@@ -17,7 +17,9 @@ Compatible with the `azure-mgmt-compute` SDK, the `az vm` CLI, Terraform's `azur
 
 ## Features
 
-- **Lifecycle**: CreateOrUpdate, Get, Delete, List (by subscription and by resource group), UpdateTags
+- **Lifecycle**: CreateOrUpdate, Get, Update (PATCH), Delete, List (by subscription and by resource group)
+- **Resize**: PATCH `properties.hardwareProfile.vmSize`; see [Update and resize](#update-and-resize)
+- **Sizes and quotas**: the regional size list, the sizes a VM can be resized to, and regional quota usages
 - **Power actions**: `start`, `powerOff`, `deallocate`, `restart`, `redeploy`, `reapply`
 - **instanceView**: reports `ProvisioningState/*` and `PowerState/*` statuses
 - **Network integration**: VM ARM resources can reference `Microsoft.Network` network
@@ -47,9 +49,13 @@ GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Compute/virt
 PATCH  /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Compute/virtualMachines/{name}
 DELETE /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Compute/virtualMachines/{name}
 GET    .../virtualMachines/{name}/instanceView
+GET    .../virtualMachines/{name}/vmSizes
 POST   .../virtualMachines/{name}/{start|powerOff|deallocate|restart|redeploy|reapply}
 GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Compute/virtualMachines
 GET    /subscriptions/{sub}/providers/Microsoft.Compute/virtualMachines
+GET    /subscriptions/{sub}/providers/Microsoft.Compute/locations/{location}/vmSizes
+GET    /subscriptions/{sub}/providers/Microsoft.Compute/locations/{location}/usages
+GET    /subscriptions/{sub}[/resourceGroups/{rg}]/providers/Microsoft.Compute/virtualMachineScaleSets
 
 # Network resources are handled by the Microsoft.Network emulator.
 ```
@@ -109,6 +115,36 @@ curl -s "$BASE/instanceView?api-version=2024-11-01"
 
 ---
 
+## Update and resize
+
+PATCH updates only what its body carries:
+
+- `tags`: present, they replace the VM's tags (`"tags": {}` clears them); left out, the tags are kept.
+- `properties.hardwareProfile.vmSize`: the VM is resized to that size. Any size is accepted, as on create.
+- Every other property in a PATCH body is ignored. Use PUT to change them.
+
+```bash
+curl -s -X PATCH "$BASE?api-version=2024-11-01" \
+  -H "Content-Type: application/json" \
+  -d '{"properties": {"hardwareProfile": {"vmSize": "Standard_B2s"}}}'
+```
+
+### Sizes and quotas
+
+Every location, whatever its name, offers the same sizes: the 780 sizes real Azure answers for `westus`,
+in Azure's order, with Azure's cores, memory, OS-disk, resource-disk and data-disk figures. They are read
+from `src/main/resources/azure/vm-sizes.json`, taken from the az CLI's test recording of
+`GET locations/westus/vmSizes` (`test_vm_size_list.yaml`). Other real regions offer a slightly different set.
+
+`virtualMachines/{name}/vmSizes` returns the same list for any existing VM.
+
+`locations/{location}/usages` reports only the regional totals (`cores`, `virtualMachines`), with limits set
+high enough never to block a test and `currentValue` always `0`. No per-family quota is listed.
+
+Scale sets are not emulated; their list endpoints always return an empty collection.
+
+---
+
 ## Container start failures
 
 In container-backed mode, a create whose backing container cannot be started keeps the VM
@@ -152,5 +188,7 @@ floci-az:
 - Container-backed mode (`mocked=false`) runs a stock base image kept alive with `tail -f /dev/null`;
   it is a real Linux container, not a true VM/hypervisor: there is no separate kernel, no cloud-init,
   and `osProfile.customData` / SSH key injection are not applied.
+- In container-backed mode a resize changes only the VM record: the container keeps its CPU and memory
+  limits and is not restarted, whereas Azure restarts a VM to resize it.
 - Network dependency shells echo submitted properties with `provisioningState = "Succeeded"`;
   NIC private IPs and public IPs are synthesized, not allocated from a real address pool.

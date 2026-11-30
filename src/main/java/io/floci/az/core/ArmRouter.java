@@ -114,7 +114,7 @@ public class ArmRouter {
         this.gate = gate;
         this.scopeResolver = scopeResolver;
         this.gated = (handler, request) -> this.gate.serve(request, handler::handle);
-        this.internalStages = List.of(this::routeMonitor, this::routeKeyVaultAtArmBase, this::routeEmailAtArmBase,
+        this.internalStages = List.of(this::routeMonitor, this::routeManagementLocks, this::routeKeyVaultAtArmBase, this::routeEmailAtArmBase,
             this::routeArmProviders, this::routeArmGeneric);
     }
 
@@ -304,6 +304,19 @@ public class ArmRouter {
         }
         return dispatcher.dispatchOrServiceDisabled(ctx, "monitor", "monitor", ctx.path(),
             diagnosticSettings ? gated : RouteDispatcher.DIRECT);
+    }
+
+    /**
+     * Management-lock lists at any scope ({scope}/providers/Microsoft.Authorization/locks), served by
+     * {@link ArmHandler}. Like diagnostic settings, a lock is an extension resource: under a resource its path
+     * also carries the resource's own provider namespace, so it must be claimed here, before
+     * {@link #routeArmProviders} hands it to that resource's handler.
+     */
+    RouteOutcome routeManagementLocks(RoutingContext ctx) {
+        if (!"GET".equalsIgnoreCase(ctx.method()) || !ArmHandler.isManagementLockListPath(ctx.path())) {
+            return Fallthrough.TO_NEXT_STAGE;
+        }
+        return dispatcher.dispatchOrServiceDisabled(ctx, "arm", "arm", ctx.path(), gated);
     }
 
     /**

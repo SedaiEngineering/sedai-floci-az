@@ -54,9 +54,13 @@ import java.util.stream.Stream;
  *   GET    subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Compute/virtualMachines    (list in rg)
  *   PUT    .../virtualMachines/{vm}            create/update
  *   GET    .../virtualMachines/{vm}            (?$expand=instanceView)
- *   PATCH  .../virtualMachines/{vm}            update tags
+ *   GET    subscriptions/{sub}[/resourceGroups/{rg}]/providers/Microsoft.Compute/virtualMachineScaleSets   (always empty)
+ *   PATCH  .../virtualMachines/{vm}            update tags and hardwareProfile.vmSize (resize)
  *   DELETE .../virtualMachines/{vm}
  *   GET    .../virtualMachines/{vm}/instanceView
+ *   GET    .../virtualMachines/{vm}/vmSizes   (sizes the VM can be resized to)
+ *   GET    subscriptions/{sub}/providers/Microsoft.Compute/locations/{loc}/vmSizes
+ *   GET    subscriptions/{sub}/providers/Microsoft.Compute/locations/{loc}/usages
  *   POST   .../virtualMachines/{vm}/{start|powerOff|deallocate|restart|redeploy|reapply}
  *   GET    subscriptions/{sub}/providers/Microsoft.Compute/locations/{loc}/operations/{opId}   (LRO status; &amp;monitor=true for the Location form)
  * </pre>
@@ -189,6 +193,19 @@ public class VmHandler implements AzureServiceHandler, Resettable, StoreIndexSou
             return operationStatus(req, segment(tail, 3));
         }
 
+        // ── Regional sizes and quotas ───────────────────────────────────────────
+        if (tail.matches("locations/[^/]+/vmSizes(?:[?].*)?") && "GET".equals(method)) {
+            return Response.ok(VmSizeCatalog.sizesBody()).type("application/json").build();
+        }
+        if (tail.matches("locations/[^/]+/usages(?:[?].*)?") && "GET".equals(method)) {
+            return Response.ok(VmSizeCatalog.usagesBody()).type("application/json").build();
+        }
+
+        // ── Scale sets are not emulated, so every list is empty ─────────────────
+        if (tail.matches("virtualMachineScaleSets(?:[?].*)?") && "GET".equals(method)) {
+            return Response.ok(Map.of("value", List.of())).type("application/json").build();
+        }
+
         // ── List in subscription ───────────────────────────────────────────────
         if (tail.matches("(?i:virtualMachines)(?:[?].*)?")
                 && !ArmPaths.containsIgnoreCase(fullPath, "/resourceGroups/")) {
@@ -209,6 +226,11 @@ public class VmHandler implements AzureServiceHandler, Resettable, StoreIndexSou
             return handleInstanceView(sub, rg, segment(tail, 1));
         }
 
+        // ── Sizes a VM can be resized to ────────────────────────────────────────
+        if (tail.matches("virtualMachines/[^/]+/vmSizes(?:[?].*)?") && "GET".equals(method)) {
+            return handleAvailableSizes(sub, rg, segment(tail, 1));
+        }
+
         // ── Power actions ───────────────────────────────────────────────────────
         if (tail.matches("(?i:virtualMachines)/[^/]+/(start|powerOff|deallocate|restart|redeploy|reapply)(?:[?].*)?")
                 && "POST".equals(method)) {
@@ -221,7 +243,7 @@ public class VmHandler implements AzureServiceHandler, Resettable, StoreIndexSou
             return switch (method) {
                 case "GET"    -> handleGet(sub, rg, vmName, expandsInstanceView(req));
                 case "PUT"    -> handleCreateOrUpdate(sub, rg, vmName, req);
-                case "PATCH"  -> handleUpdateTags(sub, rg, vmName, req);
+                case "PATCH"  -> handleUpdate(sub, rg, vmName, req);
                 case "DELETE" -> handleDelete(sub, rg, vmName);
                 default       -> methodNotAllowed();
             };
@@ -308,11 +330,12 @@ public class VmHandler implements AzureServiceHandler, Resettable, StoreIndexSou
                         + "' under resource group '" + rg + "' was not found."));
     }
 
-    private Response handleUpdateTags(String sub, String rg, String vmName, AzureRequest req) {
+    /** Applies the tags and the size ({@code hardwareProfile.vmSize}) a PATCH carries; anything it leaves out is kept. */
+    private Response handleUpdate(String sub, String rg, String vmName, AzureRequest req) {
         ArmResourceId id = vmId(sub, rg, vmName);
-        Map<String, String> tags;
+        JsonNode body;
         try {
-            tags = parseTags(readBody(req.bodyStream()).path("tags"));
+            body = readBody(req.bodyStream());
         } catch (Exception e) {
             return badRequest("Invalid request: " + e.getMessage());
         }
@@ -322,10 +345,34 @@ public class VmHandler implements AzureServiceHandler, Resettable, StoreIndexSou
                 return armNotFound("Virtual machine '" + vmName + "' not found.");
             }
             VirtualMachine vm = found.get();
-            vm.setTags(tags.isEmpty() ? null : tags);
+            if (body.has("tags")) {
+                Map<String, String> tags = parseTags(body.path("tags"));
+                vm.setTags(tags.isEmpty() ? null : tags);
+            }
+            JsonNode vmSize = body.path("properties").path("hardwareProfile").path("vmSize");
+            if (vmSize.isTextual()) {
+                setVmSize(vm, vmSize.asText());
+            }
             store.put(vm);
             return Response.ok(toArmResponse(vm, false)).type("application/json").build();
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void setVmSize(VirtualMachine vm, String vmSize) {
+        Map<String, Object> properties = vm.getProperties() != null ? vm.getProperties() : new LinkedHashMap<>();
+        Map<String, Object> hardwareProfile = properties.get("hardwareProfile") instanceof Map<?, ?> profile
+                ? (Map<String, Object>) profile : new LinkedHashMap<>();
+        hardwareProfile.put("vmSize", vmSize);
+        properties.put("hardwareProfile", hardwareProfile);
+        vm.setProperties(properties);
+    }
+
+    private Response handleAvailableSizes(String sub, String rg, String vmName) {
+        if (getVm(vmId(sub, rg, vmName)).isEmpty()) {
+            return armNotFound("Virtual machine '" + vmName + "' not found.");
+        }
+        return Response.ok(VmSizeCatalog.sizesBody()).type("application/json").build();
     }
 
     private Response handleDelete(String sub, String rg, String vmName) {
