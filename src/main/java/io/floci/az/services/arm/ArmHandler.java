@@ -55,6 +55,11 @@ public class ArmHandler implements AzureServiceHandler {
 
     private static final Logger LOG = Logger.getLogger(ArmHandler.class);
 
+    private static final String SUBSCRIPTIONS_PREFIX = "subscriptions/";
+
+    /** The tail of a management-lock list path, lower-cased, at any scope. */
+    private static final String LOCK_LIST_SUFFIX = "/providers/microsoft.authorization/locks";
+
     private final EmulatorConfig config;
     private final ApiManagementHandler apiManagementHandler;
     private final NetworkHandler networkHandler;
@@ -159,6 +164,11 @@ public class ArmHandler implements AzureServiceHandler {
 
         LOG.debugf("ArmHandler %s %s", method, path);
 
+        // ── Management locks: not emulated, so every scope lists none ─────────
+        if ("GET".equals(method) && isManagementLockListPath(path)) {
+            return Response.ok(Map.of("value", List.of())).build();
+        }
+
         // ── Template deployments without a provider segment ───────────────────
         // subscriptions/{sub}/resourcegroups/{rg}/deployments/{name}/operations: the spec's own path, and the one
         // the az CLI sends. The provider route only matches /providers/Microsoft.Resources/deployments.
@@ -260,6 +270,33 @@ public class ArmHandler implements AzureServiceHandler {
         }
 
         return armNotFound(path);
+    }
+
+    /**
+     * True for {@code GET {scope}/providers/Microsoft.Authorization/locks}. Locks are an extension resource, so at
+     * resource scope the path also carries the resource's own provider; {@code ArmRouter} claims it before the
+     * provider stage would hand it to that resource's handler.
+     *
+     * <p>The scope is a subscription, a resource group, or a resource (nested provider). Leading slashes are allowed:
+     * the Java SDK's lock client joins a trailing-slash ARM endpoint to {@code /subscriptions}, so its path arrives as
+     * {@code /subscriptions/...}. Plain string checks, not a regex: the path is client input.
+     */
+    public static boolean isManagementLockListPath(String path) {
+        if (path == null) {
+            return false;
+        }
+        int queryStart = path.indexOf('?');
+        String lc = (queryStart < 0 ? path : path.substring(0, queryStart)).toLowerCase(Locale.ROOT);
+        if (lc.endsWith("/")) {
+            lc = lc.substring(0, lc.length() - 1);
+        }
+        int scopeStart = 0;
+        while (scopeStart < lc.length() && lc.charAt(scopeStart) == '/') {
+            scopeStart++;
+        }
+        String scoped = lc.substring(scopeStart);
+        return scoped.startsWith(SUBSCRIPTIONS_PREFIX) && scoped.endsWith(LOCK_LIST_SUFFIX)
+                && scoped.length() > SUBSCRIPTIONS_PREFIX.length() + LOCK_LIST_SUFFIX.length();
     }
 
     // ── Resource Group routing ────────────────────────────────────────────────

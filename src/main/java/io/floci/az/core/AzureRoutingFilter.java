@@ -71,6 +71,7 @@ public class AzureRoutingFilter {
             armRouter::routeArmMetadataEndpoints,
             this::routeMicrosoftGraph,
             armRouter::routeMonitor,
+            armRouter::routeManagementLocks,
             armRouter::routeKeyVaultAtArmBase,
             armRouter::routeEmailAtArmBase,
             armRouter::routeArmProviders,
