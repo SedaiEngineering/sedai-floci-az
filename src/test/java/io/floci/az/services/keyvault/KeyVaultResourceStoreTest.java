@@ -3,8 +3,8 @@ package io.floci.az.services.keyvault;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.arm.ArmResourceId;
 import io.floci.az.core.cloud.CloudSuffix;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.ValidatableResponse;
 import jakarta.inject.Inject;
@@ -44,7 +44,7 @@ class KeyVaultResourceStoreTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     private static String vault(String sub, String rg, String name) {

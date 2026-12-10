@@ -1,13 +1,12 @@
 package io.floci.az.services.acr;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.arm.GlobalNameRegistry;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.acr.AcrModels.Registry;
 import io.floci.az.testing.NoDockerProfile;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import jakarta.inject.Inject;
@@ -48,7 +47,7 @@ class AcrGlobalNameTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     private static String registry(String sub, String rg, String name) {
@@ -100,7 +99,7 @@ class AcrGlobalNameTest {
         StorageBackend<String, StoredObject> backend = storageFactory.create("acr");
         String oldKey = "Sub-Legacy/RG-Legacy/legacyreg";
         backend.put(oldKey, new StoredObject(oldKey,
-            new ObjectMapper().registerModule(new JavaTimeModule()).writeValueAsBytes(legacy), Map.of(), Instant.now(),
+            JacksonConfig.jsonMapper().writeValueAsBytes(legacy), Map.of(), Instant.now(),
             oldKey));
         names.clear();
 

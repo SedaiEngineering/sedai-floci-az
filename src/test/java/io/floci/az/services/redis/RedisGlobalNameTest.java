@@ -1,13 +1,12 @@
 package io.floci.az.services.redis;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.arm.GlobalNameRegistry;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.redis.RedisModels.RedisCache;
 import io.floci.az.testing.NoDockerProfile;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import jakarta.inject.Inject;
@@ -42,7 +41,7 @@ class RedisGlobalNameTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     private static String cache(String sub, String rg, String name) {
@@ -91,7 +90,7 @@ class RedisGlobalNameTest {
         StorageBackend<String, StoredObject> backend = storageFactory.create("redis");
         String oldKey = "Sub-Legacy/RG-Legacy/legacycache";
         backend.put(oldKey, new StoredObject(oldKey,
-            new ObjectMapper().registerModule(new JavaTimeModule()).writeValueAsBytes(legacy), Map.of(), Instant.now(),
+            JacksonConfig.jsonMapper().writeValueAsBytes(legacy), Map.of(), Instant.now(),
             oldKey));
         names.clear();
 

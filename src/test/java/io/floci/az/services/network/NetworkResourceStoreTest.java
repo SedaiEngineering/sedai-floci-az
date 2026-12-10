@@ -1,8 +1,8 @@
 package io.floci.az.services.network;
 
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,7 +37,7 @@ class NetworkResourceStoreTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     private static String provider(String sub, String rg) {
@@ -96,7 +96,8 @@ class NetworkResourceStoreTest {
             .then().statusCode(201);
         given().contentType("application/json").body(record)
             .when().put(provider("SUB-DNS", "rg-dns") + "/dnsZones/EXAMPLE.COM/A/WWW" + DNS_API)
-            .then().statusCode(200).body("id", equalTo(zone + "/A/www"));
+            // the first PUT's casing is kept; the type segment is Azure's lower-case dnszones
+            .then().statusCode(200).body("id", equalTo(provider("sub-dns", "rg-dns") + "/dnszones/example.com/A/www"));
 
         given().when().get(zone + DNS_API).then().statusCode(200).body("properties.numberOfRecordSets", equalTo(3));
         given().when().get(zone + "/recordsets" + DNS_API).then().statusCode(200).body("value", hasSize(3));

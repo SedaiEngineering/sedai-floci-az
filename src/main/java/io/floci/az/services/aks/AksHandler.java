@@ -1,12 +1,9 @@
 package io.floci.az.services.aks;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.RequestUrls;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
@@ -18,18 +15,22 @@ import io.floci.az.core.arm.ArmResources;
 import io.floci.az.core.arm.ArmScope;
 import io.floci.az.core.arm.StoreIndexSource;
 import io.floci.az.core.cloud.CloudDefaults;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.aks.AksModels.AgentPoolProfile;
 import io.floci.az.services.aks.AksModels.ManagedCluster;
+import io.floci.core.storage.StorageFactory;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -68,9 +69,7 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
 
     private static final Logger LOG = Logger.getLogger(AksHandler.class);
 
-    private static final ObjectMapper MAPPER = new ObjectMapper()
-            .registerModule(new JavaTimeModule())
-            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    private static final ObjectMapper MAPPER = JacksonConfig.isoDateMapper();
 
     private static final String TYPE = "Microsoft.ContainerService/managedClusters";
     private static final String PROVIDER_PREFIX = "/providers/Microsoft.ContainerService/";
@@ -241,22 +240,26 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
     private Response handleCreateOrUpdate(String sub, String rg, String clusterName, AzureRequest req) {
         try {
             JsonNode body = readBody(req.bodyStream());
-            String location = body.path("location").asText(defaults.defaultLocation(req.scope()));
+            String location = body.path("location").asString(defaults.defaultLocation(req.scope()));
             JsonNode props = body.path("properties");
-            String k8sVersion = props.path("kubernetesVersion").asText("1.29");
-            String dnsPrefix = props.path("dnsPrefix").asText(clusterName + "-dns");
+            String k8sVersion = props.path("kubernetesVersion").asString("1.29");
+            String dnsPrefix = props.path("dnsPrefix").asString(clusterName + "-dns");
             Map<String, String> tags = parseTags(body.path("tags"));
+
+            Optional<ManagedCluster> existing = getCluster(clusterId(sub, rg, clusterName));
 
             List<AgentPoolProfile> pools = new ArrayList<>();
             JsonNode poolsNode = props.path("agentPoolProfiles");
             if (poolsNode.isArray() && !poolsNode.isEmpty()) {
                 for (JsonNode p : poolsNode) {
                     AgentPoolProfile pool = new AgentPoolProfile();
-                    pool.setName(p.path("name").asText("nodepool1"));
+                    pool.setName(p.path("name").asString("nodepool1"));
                     pool.setCount(p.path("count").asInt(1));
-                    pool.setVmSize(p.path("vmSize").asText("Standard_DS2_v2"));
-                    pool.setOsType(p.path("osType").asText("Linux"));
-                    pool.setMode(p.path("mode").asText("System"));
+                    pool.setVmSize(p.path("vmSize").asString("Standard_DS2_v2"));
+                    pool.setOsType(p.path("osType").asString("Linux"));
+                    pool.setMode(p.path("mode").asString("System"));
+                    // A pool's type is fixed when it is created: one the PUT leaves out keeps the stored type.
+                    pool.setType(p.path("type").asString(storedPoolType(existing, pool.getName())));
                     pool.setProvisioningState("Succeeded");
                     pools.add(pool);
                 }
@@ -273,8 +276,6 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
             if (pools.isEmpty()) {
                 pools.add(AgentPoolProfile.defaultPool());
             }
-
-            Optional<ManagedCluster> existing = getCluster(clusterId(sub, rg, clusterName));
 
             boolean isNew = existing.isEmpty();
             ManagedCluster cluster;
@@ -295,6 +296,14 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
             cluster.setFqdn(dnsPrefix + ".hcp." + location + ".azmk8s.io");
             cluster.setAgentPoolProfiles(pools);
             cluster.setTags(tags);
+            // A PUT without a networkProfile object keeps the cluster's: most of it can't change after creation.
+            // One that sends the object keeps the stored settings it leaves out, so the create-time defaults never
+            // replace what the cluster has.
+            if (props.path("networkProfile").isObject() || cluster.getNetworkProfile() == null) {
+                cluster.setNetworkProfile(networkProfile(
+                        MAPPER.valueToTree(updatedProfile(cluster.getNetworkProfile(), props.path("networkProfile"))),
+                        ipv6Seed(cluster)));
+            }
 
             if (config.services().aks().mocked()) {
                 cluster.setProvisioningState("Succeeded");
@@ -504,12 +513,13 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
                             return np;
                         });
                 pool.setCount(props.path("count").asInt(pool.getCount() > 0 ? pool.getCount() : 1));
-                pool.setVmSize(props.path("vmSize").asText(
+                pool.setVmSize(props.path("vmSize").asString(
                         pool.getVmSize() != null ? pool.getVmSize() : "Standard_DS2_v2"));
-                pool.setOsType(props.path("osType").asText(
+                pool.setOsType(props.path("osType").asString(
                         pool.getOsType() != null ? pool.getOsType() : "Linux"));
-                pool.setMode(props.path("mode").asText(
+                pool.setMode(props.path("mode").asString(
                         pool.getMode() != null ? pool.getMode() : "System"));
+                pool.setType(props.path("type").asString(pool.getType()));
                 pool.setProvisioningState("Succeeded");
                 store.put(cluster);
                 return Response.ok(toAgentPoolArmResponse(sub, rg, clusterName, pool))
@@ -598,11 +608,16 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
                 pm.put("vmSize", p.getVmSize());
                 pm.put("osType", p.getOsType());
                 pm.put("mode", p.getMode());
+                pm.put("type", p.getType());
                 pm.put("provisioningState", p.getProvisioningState());
                 poolsOut.add(pm);
             }
             props.put("agentPoolProfiles", poolsOut);
         }
+        // A cluster stored before networkProfile was kept gets Azure's defaults.
+        props.put("networkProfile", cluster.getNetworkProfile() != null
+                ? cluster.getNetworkProfile()
+                : networkProfile(MAPPER.createObjectNode(), ipv6Seed(cluster)));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", cluster.armId());
@@ -627,6 +642,7 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
         props.put("vmSize", pool.getVmSize());
         props.put("osType", pool.getOsType());
         props.put("mode", pool.getMode());
+        props.put("type", pool.getType());
         props.put("provisioningState", pool.getProvisioningState());
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -635,6 +651,166 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
         out.put("type", "Microsoft.ContainerService/managedClusters/agentPools");
         out.put("properties", props);
         return out;
+    }
+
+    /** The stored type of the cluster's pool {@code name}, or Azure's default for a new pool. */
+    private static String storedPoolType(Optional<ManagedCluster> cluster, String name) {
+        return cluster.map(ManagedCluster::getAgentPoolProfiles).orElse(List.of()).stream()
+                .filter(pool -> pool.getName().equals(name))
+                .map(AgentPoolProfile::getType)
+                .findFirst()
+                .orElse(AgentPoolProfile.DEFAULT_TYPE);
+    }
+
+    /**
+     * The {@code networkProfile} Azure returns for the one a request sent: the request's settings, with the defaults
+     * the ManagedClusters spec declares ({@code podCidr}, {@code serviceCidr}, {@code dnsServiceIP},
+     * {@code outboundType}) and those its examples show for a request that leaves them out (a {@code standard} load
+     * balancer, IPv4). Pods take addresses from {@code podCidr} only with kubenet or Azure CNI Overlay; plain Azure
+     * CNI gives them VNet addresses, so it gets no pod CIDR.
+     *
+     * <p>The spec declares no plugin default. A create that names no plugin gets Azure CNI Overlay with the Azure
+     * dataplane, as the AKS help documents ({@code --network-plugin} "Defaults to azure") and as every
+     * {@code az aks create} recording since February 2025 returns (earlier ones returned {@code kubenet}). The
+     * recordings also show an {@code azure} plugin getting the {@code azure} dataplane when it names none, and a
+     * cluster without a network policy getting {@code none}, or {@code cilium} on the cilium dataplane.
+     *
+     * <p>Each CIDR comes as a pair, {@code podCidr}/{@code podCidrs} and {@code serviceCidr}/{@code serviceCidrs},
+     * which Azure keeps in step (the DualStackNetworking example). An empty list counts as absent (azurerm sends
+     * {@code []} for an unset one), either form fills in the other, and the default applies only when neither is
+     * sent. {@code dnsServiceIP} defaults to {@code 10.0.0.10} only inside the default service range.
+     *
+     * <p>A dual-stack cluster ({@code ipFamilies} naming IPv6) gets an IPv6 range beside each IPv4 default, in the
+     * order of {@code ipFamilies}: a unique local {@code /64} for pods and {@code /108} for services, the shape the
+     * {@code test_aks_create_dualstack_with_default_network} recording returns. Azure picks them at random per
+     * cluster; here they come from {@code ipv6Seed}, so they stay the same across reads.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> networkProfile(JsonNode requested, String ipv6Seed) {
+        Map<String, Object> profile = requested != null && requested.isObject()
+                ? new LinkedHashMap<>(MAPPER.convertValue(requested, Map.class))
+                : new LinkedHashMap<>();
+        if (!(profile.get("networkPlugin") instanceof String s && !s.isBlank())) {
+            profile.put("networkPlugin", "azure");
+            profile.putIfAbsent("networkPluginMode", "overlay");
+        }
+        String plugin = (String) profile.get("networkPlugin");
+        if ("azure".equalsIgnoreCase(plugin)) {
+            profile.putIfAbsent("networkDataplane", "azure");
+        }
+        boolean cilium = "cilium".equalsIgnoreCase(String.valueOf(profile.get("networkDataplane")));
+        profile.putIfAbsent("networkPolicy", cilium ? "cilium" : "none");
+        boolean overlay = "overlay".equalsIgnoreCase(String.valueOf(profile.get("networkPluginMode")));
+        boolean podRange = "kubenet".equalsIgnoreCase(plugin) || overlay;
+        List<?> families = profile.get("ipFamilies") instanceof List<?> l && !l.isEmpty() ? l : List.of("IPv4");
+        profile.put("ipFamilies", families);
+        byte[] seed = sha256(ipv6Seed == null ? "" : ipv6Seed);
+        cidrPair(profile, "podCidr", "podCidrs",
+                podRange ? byFamily(families, DEFAULT_POD_CIDR, uniqueLocal(seed, 0) + "/64") : null);
+        boolean defaultServiceRange = cidrPair(profile, "serviceCidr", "serviceCidrs",
+                byFamily(families, DEFAULT_SERVICE_CIDR, uniqueLocal(seed, 8) + "/108"));
+        if (defaultServiceRange && DEFAULT_SERVICE_CIDR.equals(profile.get("serviceCidr"))) {
+            profile.putIfAbsent("dnsServiceIP", DEFAULT_DNS_SERVICE_IP);
+        }
+        profile.putIfAbsent("outboundType", "loadBalancer");
+        profile.putIfAbsent("loadBalancerSku", "standard");
+        return profile;
+    }
+
+    /**
+     * Settings that go together: a request that sends one of them replaces the stored values of the others, so a new
+     * plugin doesn't keep the old one's mode or dataplane, nor a new range the old one's list or DNS address.
+     */
+    private static final List<List<String>> NETWORK_SETTING_GROUPS = List.of(
+            List.of("networkPlugin", "networkPluginMode", "networkDataplane"),
+            List.of("podCidr", "podCidrs"),
+            List.of("serviceCidr", "serviceCidrs", "dnsServiceIP"));
+
+    /**
+     * The profile to normalize for a PUT: the stored one ({@code null} for a new cluster) with the settings the
+     * request sends. A {@code null}, blank or empty value counts as not sent (azurerm sends {@code []} for an unset
+     * list).
+     */
+    private static Map<String, Object> updatedProfile(Map<String, Object> stored, JsonNode request) {
+        Map<String, Object> sent = new LinkedHashMap<>();
+        request.properties().forEach(field -> {
+            JsonNode value = field.getValue();
+            boolean unset = value.isNull() || value.isString() && value.asString().isBlank()
+                    || value.isArray() && value.isEmpty();
+            if (!unset) {
+                sent.put(field.getKey(), MAPPER.convertValue(value, Object.class));
+            }
+        });
+        Map<String, Object> profile = stored != null ? new LinkedHashMap<>(stored) : new LinkedHashMap<>();
+        for (List<String> group : NETWORK_SETTING_GROUPS) {
+            if (group.stream().anyMatch(sent::containsKey)) {
+                group.forEach(profile::remove);
+            }
+        }
+        profile.putAll(sent);
+        return profile;
+    }
+
+    /** What makes a cluster's IPv6 ranges its own: its instance id, or its name for one stored without one. */
+    private static String ipv6Seed(ManagedCluster cluster) {
+        return cluster.getInstanceId() != null ? cluster.getInstanceId() : cluster.getName();
+    }
+
+    /** The default range for each family in {@code families}, in that order: {@code ipv4}, or {@code ipv6}. */
+    private static List<String> byFamily(List<?> families, String ipv4, String ipv6) {
+        List<String> ranges = new ArrayList<>();
+        for (Object family : families) {
+            String range = "IPv6".equalsIgnoreCase(String.valueOf(family)) ? ipv6 : ipv4;
+            if (!ranges.contains(range)) {
+                ranges.add(range);
+            }
+        }
+        return ranges;
+    }
+
+    /** A unique local (RFC 4193, {@code fd00::/8}) /64 prefix from {@code seed}'s bytes 
+     * {@code [offset, offset + 7)}. */
+    private static String uniqueLocal(byte[] seed, int offset) {
+        StringBuilder prefix = new StringBuilder("fd").append(String.format("%02x", seed[offset] & 0xff));
+        for (int i = 1; i < 7; i += 2) {
+            prefix.append(':').append(Integer.toHexString(((seed[offset + i] & 0xff) << 8) | (seed[offset + i + 1] & 0xff)));
+        }
+        return prefix.append("::").toString();
+    }
+
+    private static byte[] sha256(String value) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static final String DEFAULT_POD_CIDR = "10.244.0.0/16";
+    private static final String DEFAULT_SERVICE_CIDR = "10.0.0.0/16";
+    private static final String DEFAULT_DNS_SERVICE_IP = "10.0.0.10";
+
+    /**
+     * Keeps {@code single} and {@code list} in step: a list without the single value gives it its first entry, a
+     * single value without a (non-empty) list becomes the list, and with neither, {@code fallback} fills the list and
+     * its first entry the single value, when there is one. Returns whether {@code fallback} was used.
+     */
+    private static boolean cidrPair(Map<String, Object> profile, String single, String list, List<String> fallback) {
+        String value = profile.get(single) instanceof String s && !s.isBlank() ? s : null;
+        List<?> values = profile.get(list) instanceof List<?> l && !l.isEmpty() ? l : null;
+        if (value == null && values != null) {
+            profile.put(single, values.getFirst());
+        } else if (value != null && values == null) {
+            profile.put(list, List.of(value));
+        } else if (value == null) {
+            if (fallback == null) {
+                return false;
+            }
+            profile.put(single, fallback.getFirst());
+            profile.put(list, fallback);
+            return true;
+        }
+        return false;
     }
 
     // ── Mock kubeconfig ────────────────────────────────────────────────────────
@@ -692,7 +868,7 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
     private static Map<String, String> parseTags(JsonNode tagsNode) {
         Map<String, String> tags = new LinkedHashMap<>();
         if (tagsNode != null && tagsNode.isObject()) {
-            tagsNode.fields().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asText()));
+            tagsNode.properties().iterator().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asString()));
         }
         return tags;
     }
@@ -723,7 +899,7 @@ public class AksHandler implements AzureServiceHandler, Resettable, StoreIndexSo
 
     /**
      * Removes every cluster's k3s container and data volume, then wipes all AKS data. Used by
-     * {@code POST /_admin/reset}: a record dropped without its container leaves the container running, and nothing
+     * {@code POST /_floci/state/reset}: a record dropped without its container leaves the container running, and nothing
      * removes it later. {@code keepRunningOnShutdown} does not apply, since no record is left to reach it.
      */
     public void clear() {

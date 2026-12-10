@@ -1,11 +1,9 @@
 package io.floci.az.services.sql;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.RequestUrls;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
@@ -26,6 +24,9 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.time.Instant;
@@ -70,6 +71,7 @@ import static io.floci.az.config.EmulatorConfig.SqlDataPlaneProvider.NONE;
 public class SqlHandler implements AzureServiceHandler, Resettable, ResourceIndexContributor, GlobalNameSource {
 
     private static final Logger LOG = Logger.getLogger(SqlHandler.class);
+    private static final String PASSWORD_NOT_COMPLEX = "PasswordNotComplex";
     private static final String TYPE = "Microsoft.Sql/servers";
     private static final TypeReference<Map<String, Object>> PROPERTIES = new TypeReference<>() { };
 
@@ -92,7 +94,7 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
         this.serverManager = serverManager;
         this.provisioningService = provisioningService;
         this.names = names;
-        this.mapper = new ObjectMapper();
+        this.mapper = JacksonConfig.jsonMapper();
     }
 
     @Override public String getServiceType()           { return "sql"; }
@@ -210,7 +212,7 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
     private Response handleCheckNameAvailability(AzureRequest request) {
         try {
             JsonNode body = readBody(request.bodyStream());
-            String name = body.path("name").asText();
+            String name = body.path("name").asString();
             boolean available = names.owner(cloud(request), CloudSuffix.SQL, name).isEmpty();
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("available", available);
@@ -244,14 +246,14 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
 
         try {
             JsonNode body = readBody(request.bodyStream());
-            String location  = body.path("location").asText(defaults.defaultLocation(request.scope()));
+            String location  = body.path("location").asString(defaults.defaultLocation(request.scope()));
             JsonNode props   = body.path("properties");
             Optional<SqlState.SqlServerEntry> current = state.getServer(serverName);
             // The login and password are required to create a server only ("required for server creation"): an
             // update, such as azurerm's PUT of the server it read back, which carries no password, keeps them.
-            String login     = props.path("administratorLogin").asText(
+            String login     = props.path("administratorLogin").asString(
                 current.map(SqlState.SqlServerEntry::administratorLogin).orElse(""));
-            String password  = props.path("administratorLoginPassword").asText(
+            String password  = props.path("administratorLoginPassword").asString(
                 current.map(SqlState.SqlServerEntry::administratorLoginPassword).orElse(""));
 
             if (login.isBlank()) {
@@ -308,6 +310,13 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
                 }
 
                 serverManager.requireEulaAccepted();
+                // A real SQL Server enforces its password policy and exits on a password that breaks it, so refuse
+                // that password here, before a container is spent on it.
+                boolean passwordChanged = current.isEmpty()
+                    || !password.equals(current.get().administratorLoginPassword());
+                if (passwordChanged && !SqlServerManager.meetsPasswordPolicy(password)) {
+                    return passwordNotComplex();
+                }
                 if (current.isPresent() && "Creating".equals(current.get().provisioningState())) {
                     Optional<SqlProvisioningService.SqlProvisioningOperation> active =
                         provisioningService.activeOperation(serverName);
@@ -325,6 +334,14 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
                 if (current.isPresent()
                         && "Ready".equals(current.get().provisioningState())
                         && hasDataPlaneRuntime(current.get())) {
+                    if (passwordChanged) {
+                        // Applied in SQL Server first: if it refuses, the stored password stays the one that works.
+                        try {
+                            serverManager.rotateAdminPassword(current.get(), password);
+                        } catch (SqlServerManager.SqlStartupException refused) {
+                            return ArmErrors.error(500, refused.code(), refused.getMessage());
+                        }
+                    }
                     SqlState.SqlServerEntry updated = desiredEntry(current, serverName, sub, rg,
                         location, login, password, tags, access, "Ready");
                     state.updateServer(updated);
@@ -361,7 +378,8 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
     private Response operationResponse(AzureRequest request,
                                        SqlProvisioningService.SqlProvisioningOperation operation) {
         if (operation.errorCode() != null) {
-            return ArmErrors.error(500, operation.errorCode(), operation.errorMessage());
+            int status = PASSWORD_NOT_COMPLEX.equals(operation.errorCode()) ? 400 : 500;
+            return ArmErrors.error(status, operation.errorCode(), operation.errorMessage());
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("name", operation.id());
@@ -449,6 +467,11 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
         return stored == null ? requested == null : stored.equalsIgnoreCase(requested);
     }
 
+    /** A managed server that is up: the one place database changes reach SQL Server. */
+    private static boolean hasRunningDataPlane(SqlState.SqlServerEntry server) {
+        return "Ready".equals(server.provisioningState()) && hasDataPlaneRuntime(server);
+    }
+
     private static boolean hasDataPlaneRuntime(SqlState.SqlServerEntry server) {
         return server.containerId() != null && server.hostPort() > 0;
     }
@@ -502,25 +525,38 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
     }
 
     private Response createOrUpdateDatabase(AzureRequest request, String serverName, String dbName) {
-        Optional<SqlState.SqlServerEntry> serverOpt = state.getServer(serverName);
-        if (serverOpt.isEmpty()) return notFound("Server '" + serverName + "' not found");
+        if (!state.serverExists(serverName)) return notFound("Server '" + serverName + "' not found");
 
         try {
             SqlState.SqlDatabaseRequest requested = databaseRequest(readBody(request.bodyStream()));
-            // The emulator tracks the database in state only.
-            // Actual CREATE DATABASE is the responsibility of the application
-            // (Flyway, Liquibase, EF Core, etc.) using the JDBC URL from /connect.
-            // An update keeps the database's id, creation date and settings, read in the same step as the write.
-            Optional<SqlState.DatabaseWrite> written = state.createOrUpdateDatabase(serverName, dbName, existing ->
-                existing.map(current -> current.updatedWith(requested, true))
-                    .orElseGet(() -> SqlState.SqlDatabaseEntry.create(dbName, serverName, requested)));
-            if (written.isEmpty()) {
-                return notFound("Server '" + serverName + "' not found");
-            }
+            // The check, the SQL change and the state write share the server's lock with the end of provisioning
+            // and with DELETE, so neither a server turning Ready nor a concurrent DELETE can leave them apart.
+            synchronized (provisioningService.serverLock(serverName)) {
+                Optional<SqlState.SqlServerEntry> serverOpt = state.getServer(serverName);
+                if (serverOpt.isEmpty()) {
+                    return notFound("Server '" + serverName + "' not found");
+                }
+                // On Azure the database exists once the PUT completes, so a ready managed server creates it now. A
+                // server still starting creates it when provisioning ends, from the state written here.
+                if (hasRunningDataPlane(serverOpt.get())) {
+                    try {
+                        serverManager.createDatabase(serverOpt.get(), dbName);
+                    } catch (SqlServerManager.SqlStartupException refused) {
+                        return ArmErrors.error(500, refused.code(), refused.getMessage());
+                    }
+                }
+                // An update keeps the database's id, creation date and settings, read in the same step as the write.
+                Optional<SqlState.DatabaseWrite> written = state.createOrUpdateDatabase(serverName, dbName,
+                    existing -> existing.map(current -> current.updatedWith(requested, true))
+                        .orElseGet(() -> SqlState.SqlDatabaseEntry.create(dbName, serverName, requested)));
+                if (written.isEmpty()) {
+                    return notFound("Server '" + serverName + "' not found");
+                }
 
-            return Response.status(written.get().created() ? 201 : 200)
-                .entity(databaseResponse(written.get().database(), serverOpt.get()))
-                .build();
+                return Response.status(written.get().created() ? 201 : 200)
+                    .entity(databaseResponse(written.get().database(), serverOpt.get()))
+                    .build();
+            }
 
         } catch (IllegalArgumentException e) {
             return badRequest(e.getMessage());
@@ -556,7 +592,7 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
     }
 
     private static String textOrNull(JsonNode node) {
-        return node.isTextual() && !node.asText().isBlank() ? node.asText() : null;
+        return node.isString() && !node.asString().isBlank() ? node.asString() : null;
     }
 
     /** An integer, or its decimal string (the shape this emulator once answered). */
@@ -564,8 +600,8 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
         if (node.canConvertToLong() && node.isIntegralNumber()) {
             return node.asLong();
         }
-        if (node.isTextual() && node.asText().matches("\\d{1,18}")) {
-            return Long.parseLong(node.asText());
+        if (node.isString() && node.asString().matches("\\d{1,18}")) {
+            return Long.parseLong(node.asString());
         }
         return null;
     }
@@ -580,13 +616,22 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
 
     private Response deleteDatabase(String serverName, String dbName) {
         if ("master".equalsIgnoreCase(dbName)) return badRequest("Cannot drop the master database");
-        Optional<SqlState.SqlServerEntry> serverOpt = state.getServer(serverName);
-        if (serverOpt.isEmpty()) return notFound("Server '" + serverName + "' not found");
-        if (!state.databaseExists(serverName, dbName))
-            return notFound("Database '" + dbName + "' not found");
-        // Remove from state only: actual DROP DATABASE is the application's responsibility.
-        state.removeDatabase(serverName, dbName);
-        return Response.status(204).build();
+        if (!state.serverExists(serverName)) return notFound("Server '" + serverName + "' not found");
+        synchronized (provisioningService.serverLock(serverName)) {
+            Optional<SqlState.SqlServerEntry> serverOpt = state.getServer(serverName);
+            if (serverOpt.isEmpty()) return notFound("Server '" + serverName + "' not found");
+            if (!state.databaseExists(serverName, dbName))
+                return notFound("Database '" + dbName + "' not found");
+            if (hasRunningDataPlane(serverOpt.get())) {
+                try {
+                    serverManager.dropDatabase(serverOpt.get(), dbName);
+                } catch (SqlServerManager.SqlStartupException refused) {
+                    return ArmErrors.error(500, refused.code(), refused.getMessage());
+                }
+            }
+            state.removeDatabase(serverName, dbName);
+            return Response.status(204).build();
+        }
     }
 
     private Response handleDatabaseList(String serverName) {
@@ -622,8 +667,8 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
         try {
             JsonNode body  = readBody(request.bodyStream());
             JsonNode props = body.path("properties");
-            String start   = props.path("startIpAddress").asText();
-            String end     = props.path("endIpAddress").asText();
+            String start   = props.path("startIpAddress").asString();
+            String end     = props.path("endIpAddress").asString();
             if (start.isBlank() || end.isBlank())
                 return badRequest("startIpAddress and endIpAddress are required");
             SqlState.SqlFirewallRule rule = new SqlState.SqlFirewallRule(ruleName, start, end);
@@ -914,7 +959,7 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
     private static Map<String, String> parseTags(JsonNode tagsNode) {
         Map<String, String> tags = new LinkedHashMap<>();
         if (tagsNode != null && tagsNode.isObject()) {
-            tagsNode.fields().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asText()));
+            tagsNode.properties().iterator().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asString()));
         }
         return tags;
     }
@@ -997,6 +1042,12 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
         return ArmErrors.notFound(message);
     }
 
+    /** {@code PasswordNotComplex}, one of the 400 codes Servers_CreateOrUpdate declares (2023-08-01-preview). */
+    private static Response passwordNotComplex() {
+        return ArmErrors.error(400, PASSWORD_NOT_COMPLEX, "The provided password is not complex enough. It needs "
+            + "8 to 128 characters, from at least three of uppercase letters, lowercase letters, digits and symbols.");
+    }
+
     private static Response badRequest(String message) {
         return ArmErrors.error(400, "InvalidRequest", message);
     }
@@ -1023,7 +1074,7 @@ public class SqlHandler implements AzureServiceHandler, Resettable, ResourceInde
 
     /**
      * Stops all running SQL Server containers and wipes state.
-     * Used by {@code POST /_admin/reset} for test isolation.
+     * Used by {@code POST /_floci/state/reset} for test isolation.
      */
     public synchronized void clear() {
         provisioningService.clear();

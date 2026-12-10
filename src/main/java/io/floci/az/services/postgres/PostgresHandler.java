@@ -1,10 +1,9 @@
 package io.floci.az.services.postgres;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.RequestUrls;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
@@ -25,6 +24,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.security.SecureRandom;
@@ -98,7 +99,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
     private final PostgresServerManager serverManager;
     private final GlobalNameRegistry names;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     /** An instance field, not a static one: a SecureRandom seeded at native image build time is refused. */
     private final SecureRandom random = new SecureRandom();
 
@@ -244,7 +245,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
     private Response handleCheckNameAvailability(AzureRequest request) {
         try {
             JsonNode body = readBody(request.bodyStream());
-            String name = body.path("name").asText();
+            String name = body.path("name").asString();
             boolean available = names.owner(cloud(request), CloudSuffix.POSTGRES, name).isEmpty();
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("nameAvailable", available);
@@ -290,8 +291,8 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
 
             if (isNew) {
                 PostgresState.AuthConfig authConfig = authConfig(props.path("authConfig"));
-                String login    = props.path("administratorLogin").asText();
-                String password = props.path("administratorLoginPassword").asText();
+                String login    = props.path("administratorLogin").asString();
+                String password = props.path("administratorLoginPassword").asString();
                 boolean generatedLogin = passwordAuthDisabled(authConfig);
                 if (generatedLogin) {
                     // Azure needs administratorLogin only "the first time that you enable password based
@@ -304,11 +305,11 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                     if (password.isBlank()) return badRequest("administratorLoginPassword is required");
                 }
 
-                String location = body.path("location").asText(defaults.defaultLocation(request.scope()));
-                String version  = props.path("version").asText("16");
+                String location = body.path("location").asString(defaults.defaultLocation(request.scope()));
+                String version  = props.path("version").asString("16");
                 int storageGB   = props.path("storage").path("storageSizeGB").asInt(32);
-                String skuName  = sku.path("name").asText("Standard_B1ms");
-                String skuTier  = sku.path("tier").asText("Burstable");
+                String skuName  = sku.path("name").asString("Standard_B1ms");
+                String skuTier  = sku.path("tier").asString("Burstable");
 
                 PostgresState.ServerEntry entry = new PostgresState.ServerEntry(
                     serverName, sub, rg, location, version, login, password,
@@ -340,7 +341,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
             }
 
             // Update existing server metadata in place — do NOT restart the container.
-            String password = props.path("administratorLoginPassword").asText("");
+            String password = props.path("administratorLoginPassword").asString("");
 
             // Rotate-then-commit under the start lock the create holds across startServer and
             // attachContainer: an update that lands while the container starts waits for it, then
@@ -359,10 +360,10 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                     return notFound("Server '" + serverName + "' not found");
                 }
                 PostgresState.ServerEntry live = current.get();
-                String version  = props.path("version").asText(live.version());
+                String version  = props.path("version").asString(live.version());
                 int storageGB   = props.path("storage").path("storageSizeGB").asInt(live.storageSizeGB());
-                String skuName  = sku.path("name").asText(live.skuName());
-                String skuTier  = sku.path("tier").asText(live.skuTier());
+                String skuName  = sku.path("name").asString(live.skuName());
+                String skuTier  = sku.path("tier").asString(live.skuTier());
                 Map<String, String> mergedTags = body.has("tags") ? tags : live.tags();
                 PostgresState.AuthConfig authConfig = updatedAuthConfig(props.path("authConfig"), live.authConfig(), isPatch);
                 PostgresState.Network network = updatedNetwork(props.path("network"), live.network(), isPatch);
@@ -371,7 +372,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                 // and never changes it after (2025-08-01). A server created with password sign-in off carries
                 // only the generated superuser, so the first enable adds the client's login as a new role.
                 boolean firstPasswordEnable = live.generatedLogin() && !passwordAuthDisabled(authConfig);
-                String requestedLogin = props.path("administratorLogin").asText("");
+                String requestedLogin = props.path("administratorLogin").asString("");
                 if (firstPasswordEnable && requestedLogin.isBlank()) {
                     return badRequest("administratorLogin is required the first time password authentication is enabled");
                 }
@@ -404,6 +405,9 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                 if (!state.replaceServer(live, updated)) {
                     return notFound("Server '" + serverName + "' not found");
                 }
+            }
+            if (!config.services().postgres().mocked()) {
+                updated = ensureStarted(updated);
             }
             return accepted(request, updated.armId(), serverResponse(updated));
 
@@ -455,6 +459,9 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                     entry = current.get();
                 } else {
                     entry = serverManager.startServer(claimed);
+                    // Before the container is published: once attached, a request that sees it skips the lock
+                    // and could connect to a recorded database that is not created yet.
+                    createRecordedDatabases(entry);
                     Optional<PostgresState.ServerEntry> attached = state.attachContainer(entry);
                     if (attached.isPresent()) {
                         entry = attached.get();
@@ -473,6 +480,21 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                 .build());
         }
         return Optional.of(created(request, entry));
+    }
+
+    /**
+     * Creates in a freshly started container the databases state already holds for it: a database PUT that took the
+     * server's lock after the claim but before this start stored its record with no container to create it in. A
+     * database the container refuses is logged and left recorded; the server itself is up.
+     */
+    private void createRecordedDatabases(PostgresState.ServerEntry entry) {
+        for (PostgresState.DatabaseEntry db : state.listDatabases(entry.serverName())) {
+            try {
+                serverManager.createDatabase(entry, db.databaseName());
+            } catch (RuntimeException e) {
+                LOG.errorf(e, "Error creating database %s on server %s", db.databaseName(), entry.serverName());
+            }
+        }
     }
 
     /**
@@ -516,8 +538,8 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
                 try {
                     JsonNode props = readBody(request.bodyStream()).path("properties");
                     PostgresState.AdministratorEntry admin = new PostgresState.AdministratorEntry(objectId,
-                        props.path("principalName").asText(null), props.path("principalType").asText(null),
-                        props.path("tenantId").asText(null));
+                        props.path("principalName").asString(null), props.path("principalType").asString(null),
+                        props.path("tenantId").asString(null));
                     state.putAdministrator(serverName, admin);
                     yield accepted(request, administratorId(server.get(), objectId),
                         administratorResponse(server.get(), admin));
@@ -565,16 +587,31 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
         try {
             JsonNode body  = readBody(request.bodyStream());
             JsonNode props = body.path("properties");
-            String charset   = props.path("charset").asText("");
-            String collation = props.path("collation").asText("");
+            String charset   = props.path("charset").asString("");
+            String collation = props.path("collation").asString("");
 
-            // The emulator tracks the database in state only. Actual CREATE DATABASE is the
-            // application's responsibility (psql, Flyway, Liquibase, etc.) via the /connect URL.
-            PostgresState.DatabaseEntry db = PostgresState.DatabaseEntry.create(
-                dbName, serverName, charset, collation);
-            state.putDatabase(serverName, db);
+            // On Azure the database exists once the PUT completes, so a running server creates it now. charset
+            // and collation are kept as sent; the database takes the server's defaults. The engine change and the
+            // state write happen under the server's lock, so a concurrent PUT or DELETE cannot leave them apart.
+            // The server is read again inside the lock: a create holds it while the container starts, and the
+            // entry read before the wait still has no container.
+            PostgresState.DatabaseEntry db;
+            PostgresState.ServerEntry live;
+            synchronized (serverLock(serverName)) {
+                Optional<PostgresState.ServerEntry> current = server(request, serverName);
+                if (current.isEmpty()) {
+                    return notFound("Server '" + serverName + "' not found");
+                }
+                live = current.get();
+                String name = storedDatabaseName(serverName, dbName);
+                if (hasDataPlane(live)) {
+                    serverManager.createDatabase(live, name);
+                }
+                db = PostgresState.DatabaseEntry.create(name, serverName, charset, collation);
+                state.putDatabase(serverName, db);
+            }
 
-            Map<String, Object> resp = databaseResponse(db, serverOpt.get());
+            Map<String, Object> resp = databaseResponse(db, live);
             return accepted(request, String.valueOf(resp.get("id")), resp);
         } catch (Exception e) {
             LOG.errorf(e, "Error creating database %s on server %s", dbName, serverName);
@@ -593,10 +630,43 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
     private Response deleteDatabase(AzureRequest request, String serverName, String dbName) {
         Optional<PostgresState.ServerEntry> serverOpt = server(request, serverName);
         if (serverOpt.isEmpty()) return notFound("Server '" + serverName + "' not found");
-        if (!state.databaseExists(serverName, dbName))
-            return notFound("Database '" + dbName + "' not found");
-        state.removeDatabase(serverName, dbName);
+        synchronized (serverLock(serverName)) {
+            // Read again inside the lock, for the container a create may have attached during the wait.
+            Optional<PostgresState.ServerEntry> current = server(request, serverName);
+            if (current.isEmpty()) {
+                return notFound("Server '" + serverName + "' not found");
+            }
+            if (!state.databaseExists(serverName, dbName)) {
+                return notFound("Database '" + dbName + "' not found");
+            }
+            if (hasDataPlane(current.get())) {
+                try {
+                    serverManager.dropDatabase(current.get(), storedDatabaseName(serverName, dbName));
+                } catch (RuntimeException e) {
+                    LOG.errorf(e, "Error dropping database %s on server %s", dbName, serverName);
+                    return Response.status(500).entity(Map.of("error", String.valueOf(e.getMessage()))).build();
+                }
+            }
+            state.removeDatabase(serverName, dbName);
+        }
         return Response.status(204).build();
+    }
+
+    /**
+     * The spelling a database was created with. State matches names case-insensitively, as ARM does, but a quoted
+     * PostgreSQL identifier is case-sensitive, so every statement names the database as it was first created.
+     */
+    private String storedDatabaseName(String serverName, String dbName) {
+        return state.getDatabase(serverName, dbName).map(PostgresState.DatabaseEntry::databaseName).orElse(dbName);
+    }
+
+    private Object serverLock(String serverName) {
+        return startLocks.computeIfAbsent(serverName.toLowerCase(), k -> new Object());
+    }
+
+    /** Whether the server has a running PostgreSQL to apply database changes to. */
+    private boolean hasDataPlane(PostgresState.ServerEntry server) {
+        return !config.services().postgres().mocked() && server.containerId() != null;
     }
 
     private Response handleDatabaseList(AzureRequest request, String serverName) {
@@ -633,8 +703,8 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
         try {
             JsonNode body  = readBody(request.bodyStream());
             JsonNode props = body.path("properties");
-            String start   = props.path("startIpAddress").asText();
-            String end     = props.path("endIpAddress").asText();
+            String start   = props.path("startIpAddress").asString();
+            String end     = props.path("endIpAddress").asString();
             if (start.isBlank() || end.isBlank())
                 return badRequest("startIpAddress and endIpAddress are required");
             PostgresState.FirewallRule rule = new PostgresState.FirewallRule(ruleName, start, end);
@@ -668,7 +738,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
             case "PUT", "PATCH" -> {
                 try {
                     JsonNode body = readBody(request.bodyStream());
-                    String value  = body.path("properties").path("value").asText("");
+                    String value  = body.path("properties").path("value").asString("");
                     state.putConfiguration(serverName, cfgName, value);
                     Map<String, Object> resp = configurationResponse(serverName, cfgName, value);
                     yield accepted(request, String.valueOf(resp.get("id")), resp);
@@ -696,7 +766,18 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
     // ── Convenience /connect ──────────────────────────────────────────────────
 
     private Response handleServerConnect(AzureRequest request, String serverName) {
-        return server(request, serverName)
+        Optional<PostgresState.ServerEntry> found = server(request, serverName);
+        if (found.isPresent() && !config.services().postgres().mocked()) {
+            try {
+                found = Optional.of(ensureStarted(found.get()));
+            } catch (Exception e) {
+                LOG.errorf(e, "Failed to restart PostgreSQL container for server=%s", serverName);
+                return Response.status(500)
+                    .entity(Map.of("error", "ContainerStartFailed", "message", String.valueOf(e.getMessage())))
+                    .build();
+            }
+        }
+        return found
             .map(s -> {
                 PostgresConnectionInfo info = PostgresConnectionInfo.of(
                     s.fullyQualifiedDomainName(), s.hostPort(),
@@ -784,8 +865,8 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
         if (node == null || !node.isObject()) {
             return null;
         }
-        return new PostgresState.AuthConfig(node.path("activeDirectoryAuth").asText(null),
-            node.path("passwordAuth").asText(null), node.path("tenantId").asText(null));
+        return new PostgresState.AuthConfig(node.path("activeDirectoryAuth").asString(null),
+            node.path("passwordAuth").asString(null), node.path("tenantId").asString(null));
     }
 
     /**
@@ -811,8 +892,8 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
         if (node == null || !node.isObject()) {
             return null;
         }
-        return new PostgresState.Network(node.path("delegatedSubnetResourceId").asText(null),
-            node.path("privateDnsZoneArmResourceId").asText(null), node.path("publicNetworkAccess").asText(null));
+        return new PostgresState.Network(node.path("delegatedSubnetResourceId").asString(null),
+            node.path("privateDnsZoneArmResourceId").asString(null), node.path("publicNetworkAccess").asString(null));
     }
 
     /**
@@ -935,7 +1016,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
     private static Map<String, String> parseTags(JsonNode tagsNode) {
         Map<String, String> tags = new LinkedHashMap<>();
         if (tagsNode != null && tagsNode.isObject()) {
-            tagsNode.fields().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asText()));
+            tagsNode.properties().iterator().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asString()));
         }
         return tags;
     }
@@ -951,6 +1032,40 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
 
     // ── Standard error responses ──────────────────────────────────────────────
 
+
+    /**
+     * Starts the container of a server that has none: one restored from persistent storage, which comes back with
+     * {@code containerId=null}. Its recorded databases are created in the fresh container before it is returned, so
+     * a client that connects next finds them. A server with a live container passes through untouched; callers skip
+     * this in mocked mode. Mirrors {@code MySqlHandler.ensureStarted}.
+     */
+    private PostgresState.ServerEntry ensureStarted(PostgresState.ServerEntry entry) {
+        if (entry.containerId() != null) {
+            return entry;
+        }
+        synchronized (serverLock(entry.serverName())) {
+            Optional<PostgresState.ServerEntry> found = state.getServer(PostgresState.serverId(entry));
+            if (found.isEmpty()) {
+                // Deleted since the caller read it: starting a container would bring it back.
+                return entry;
+            }
+            PostgresState.ServerEntry current = found.get();
+            if (current.containerId() != null) {
+                return current;
+            }
+            PostgresState.ServerEntry started = serverManager.startServer(current);
+            // Before the container is published: once attached, a /connect that sees it returns without the lock,
+            // and its client must find every recorded database already there.
+            createRecordedDatabases(started);
+            Optional<PostgresState.ServerEntry> attached = state.attachContainer(started);
+            if (attached.isEmpty()) {
+                // Deleted while its container started, which delete does not wait for.
+                stopQuietly(started);
+                return entry;
+            }
+            return attached.get();
+        }
+    }
 
     private void stopQuietly(PostgresState.ServerEntry entry) {
         try {
@@ -1021,7 +1136,7 @@ public class PostgresHandler implements AzureServiceHandler, Resettable, Resourc
 
     /**
      * Stops all running PostgreSQL containers and wipes state.
-     * Used by {@code POST /_admin/reset} for test isolation.
+     * Used by {@code POST /_floci/state/reset} for test isolation.
      */
     public void clear() {
         state.listServers().forEach(entry -> {

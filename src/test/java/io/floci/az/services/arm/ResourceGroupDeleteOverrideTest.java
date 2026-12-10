@@ -48,7 +48,7 @@ class ResourceGroupDeleteOverrideTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     /** The cascade goes through each vault's own delete, so a vault in the group is soft-deleted, not lost. */
@@ -66,6 +66,24 @@ class ResourceGroupDeleteOverrideTest {
                 + "/providers/Microsoft.KeyVault/locations/eastus/deletedVaults/kv-cascade" + keyVaultApi)
             .then().statusCode(200)
             .body("properties.vaultId", equalTo(group("rg-kv") + "/providers/Microsoft.KeyVault/vaults/kv-cascade"));
+    }
+
+    /** The cascade goes through each account's own delete, so an Azure OpenAI account is soft-deleted, not lost. */
+    @Test
+    void theCascadeSoftDeletesACognitiveServicesAccount() {
+        String cognitiveApi = "?api-version=2026-03-01";
+        json("{\"location\":\"eastus\"}").when().put(group("rg-aoai") + API).then().statusCode(201);
+        json("{\"location\":\"eastus\",\"kind\":\"OpenAI\",\"sku\":{\"name\":\"S0\"},"
+                + "\"properties\":{\"customSubDomainName\":\"aoai-cascade\"}}")
+            .when().put(group("rg-aoai") + "/providers/Microsoft.CognitiveServices/accounts/aoai-cascade" + cognitiveApi)
+            .then().statusCode(201);
+
+        given().when().delete(group("rg-aoai") + API).then().statusCode(202);
+
+        given().when().get("/subscriptions/" + SUB + "/providers/Microsoft.CognitiveServices/locations/eastus"
+                + "/resourceGroups/rg-aoai/deletedAccounts/aoai-cascade" + cognitiveApi)
+            .then().statusCode(200)
+            .body("properties.customSubDomainName", equalTo("aoai-cascade"));
     }
 
     /** Azure soft-deletes the workspaces and API Management services of a deleted group, so azd purges them after. */
@@ -144,6 +162,28 @@ class ResourceGroupDeleteOverrideTest {
         given().when().get(search + searchApi).then().statusCode(404);
         json(body).when().put(group("rg-other") + "/providers/Microsoft.Search/searchServices/idx-search" + searchApi)
             .then().statusCode(201);
+    }
+
+    /** A Cosmos DB account is listed with its group and deleted with it, its data-plane databases too. */
+    @Test
+    void theCascadeDeletesACosmosAccountWithItsDataPlaneDatabases() {
+        String cosmosApi = "?api-version=2024-05-15";
+        json("{\"location\":\"eastus\"}").when().put(group("rg-cosmos") + API).then().statusCode(201);
+        String account = group("rg-cosmos") + "/providers/Microsoft.DocumentDB/databaseAccounts/cascade-cosmos";
+        json("{\"location\":\"eastus\",\"properties\":{\"databaseAccountOfferType\":\"Standard\"}}")
+            .when().put(account + cosmosApi).then().statusCode(200);
+        json("{\"properties\":{\"resource\":{\"id\":\"shop\"}}}")
+            .when().put(account + "/sqlDatabases/shop" + cosmosApi).then().statusCode(200);
+        given().when().get("/cascade-cosmos-cosmos/dbs/shop").then().statusCode(200);
+
+        given().when().get(group("rg-cosmos") + "/resources" + API)
+            .then().statusCode(200)
+            .body("value.id", hasItem(account));
+
+        given().when().delete(group("rg-cosmos") + API).then().statusCode(202);
+
+        given().when().get(account + cosmosApi).then().statusCode(404);
+        given().when().get("/cascade-cosmos-cosmos/dbs/shop").then().statusCode(404);
     }
 
     /**

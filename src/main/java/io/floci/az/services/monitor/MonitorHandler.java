@@ -1,10 +1,9 @@
 package io.floci.az.services.monitor;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.arm.ArmErrors;
@@ -17,12 +16,12 @@ import io.floci.az.core.arm.ArmResources;
 import io.floci.az.core.arm.ArmScope;
 import io.floci.az.core.arm.StoreIndexSource;
 import io.floci.az.core.cloud.CloudDefaults;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.monitor.MonitorModels.BillingFeatures;
 import io.floci.az.services.monitor.MonitorModels.DeletedWorkspace;
 import io.floci.az.services.monitor.MonitorModels.MonitorResource;
 import io.floci.az.services.monitor.activitylog.ActivityLogEndpoint;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.runtime.configuration.MemorySize;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -30,6 +29,9 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -58,7 +60,7 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
         StoreIndexSource {
 
     private static final Logger LOG = Logger.getLogger(MonitorHandler.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private static final Pattern WORKSPACE_PATTERN = Pattern.compile(
         "subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\\.OperationalInsights/workspaces/([^/?]+)", Pattern.CASE_INSENSITIVE);
@@ -82,16 +84,15 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
             + "(/currentbillingfeatures)?/?(?:\\?.*)?",
         Pattern.CASE_INSENSITIVE);
 
-    /** Matches any resource path with a diagnostic-settings extension resource appended. */
-    private static final Pattern DIAG_SETTINGS_PATTERN = Pattern.compile(
-        "(.+)/providers/microsoft\\.insights/diagnosticsettings(?:/([^/?]+))?",
-        Pattern.CASE_INSENSITIVE);
-
-    /** The workspaces, data collection endpoints and rules and components a resource group or subscription lists. */
+    /**
+     * The workspaces, data collection endpoints and rules, components, metric alerts and action groups a resource
+     * group or subscription lists.
+     */
     private static final Pattern COLLECTION_PATTERN = Pattern.compile(
         "subscriptions/([^/]+)(?:/resourceGroups/([^/]+))?/providers/"
             + "(Microsoft\\.OperationalInsights/workspaces|Microsoft\\.Insights/dataCollectionEndpoints"
-            + "|Microsoft\\.Insights/dataCollectionRules|Microsoft\\.Insights/components)/?(?:\\?.*)?",
+            + "|Microsoft\\.Insights/dataCollectionRules|Microsoft\\.Insights/components"
+            + "|Microsoft\\.Insights/metricAlerts|Microsoft\\.Insights/actionGroups)/?(?:\\?.*)?",
         Pattern.CASE_INSENSITIVE);
 
     /** {@code DeletedWorkspaces_List} and {@code DeletedWorkspaces_ListByResourceGroup}. */
@@ -109,7 +110,6 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
     static final Duration SOFT_DELETE_RETENTION = Duration.ofDays(14);
     static final String DCE_TYPE = "Microsoft.Insights/dataCollectionEndpoints";
     static final String DCR_TYPE = "Microsoft.Insights/dataCollectionRules";
-    static final String DIAGNOSTIC_SETTINGS_TYPE = "Microsoft.Insights/diagnosticSettings";
     static final String COMPONENT_TYPE = "Microsoft.Insights/components";
 
     /** The type path of a component's billing features record key: the component id with this segment appended. */
@@ -138,6 +138,8 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
     private final ArmResourceStore<MonitorResource> diagnosticSettings;
     private final ArmResourceStore<Map<String, Object>> components;
     private final ArmResourceStore<BillingFeatures> billingFeatures;
+    private final MonitorMetricAlerts metricAlerts;
+    private final MonitorActionGroups actionGroups;
 
     /**
      * Held by a component PUT and DELETE and by a billing features PUT. A billing PUT checks that its component
@@ -174,12 +176,14 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
             MonitorResource::id, key -> key.startsWith("dce/"));
         this.rules = ArmResourceStore.create(factory, "monitor", DCR_TYPE, MonitorResource.class,
             MonitorResource::id, key -> key.startsWith("dcr/"));
-        this.diagnosticSettings = ArmResourceStore.create(factory, "monitor", DIAGNOSTIC_SETTINGS_TYPE,
+        this.diagnosticSettings = ArmResourceStore.create(factory, "monitor", DiagnosticSettings.TYPE,
             MonitorResource.class, MonitorResource::id, key -> key.startsWith("diag/"));
         this.components = ArmResourceStore.create(factory, "monitor", COMPONENT_TYPE, documentType(),
             document -> String.valueOf(document.get("id")), key -> false);
         this.billingFeatures = ArmResourceStore.create(factory, "monitor", BILLING_FEATURES_TYPE,
             BillingFeatures.class, BillingFeatures::id, key -> false);
+        this.metricAlerts = new MonitorMetricAlerts(factory);
+        this.actionGroups = new MonitorActionGroups(factory);
         this.config = config;
         this.maxDecodedBodyBytes = maxBodySize.asLongValue();
     }
@@ -265,17 +269,31 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
             return handleDcrArm(req, path, method);
         } else if (ArmPaths.hasProviderType(path, "Microsoft.Insights", "components")) {
             return handleComponentArm(req, path, method);
+        } else if (ArmPaths.hasProviderType(path, "Microsoft.Insights", "metricAlerts")) {
+            return metricAlerts.handle(req, path, method);
+        } else if (ArmPaths.hasProviderType(path, "Microsoft.Insights", "actionGroups")) {
+            return actionGroups.handle(req, path, method);
         } else if (isDiagnosticSettingsPath(path)) {
             return handleDiagnosticSettingsArm(req, path, method.toUpperCase());
         }
         return ArmErrors.notFound("Resource not found: " + path);
     }
 
-    /** The workspaces, data collection endpoints, rules or components in a resource group, or a whole subscription. */
+    /**
+     * The workspaces, data collection endpoints, rules, components, metric alerts or action groups in a resource
+     * group, or a whole subscription.
+     */
     private Response listCollection(String type, ArmScope scope) {
-        List<?> value = COMPONENT_TYPE.equalsIgnoreCase(type)
-            ? components.list(scope).stream().map(ArmResourceStore.Stored::value).toList()
-            : storeOf(type).list(scope).stream().map(ArmResourceStore.Stored::value).toList();
+        List<?> value;
+        if (COMPONENT_TYPE.equalsIgnoreCase(type)) {
+            value = components.list(scope).stream().map(ArmResourceStore.Stored::value).toList();
+        } else if (MonitorMetricAlerts.TYPE.equalsIgnoreCase(type)) {
+            value = metricAlerts.list(scope);
+        } else if (MonitorActionGroups.TYPE.equalsIgnoreCase(type)) {
+            value = actionGroups.list(scope);
+        } else {
+            value = storeOf(type).list(scope).stream().map(ArmResourceStore.Stored::value).toList();
+        }
         return Response.ok(Map.of("value", value)).type(MediaType.APPLICATION_JSON).build();
     }
 
@@ -310,8 +328,8 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
     }
 
     /**
-     * Workspaces, data collection endpoints and rules and components in a subscription, or in one of its resource
-     * groups. Diagnostic settings are extension resources and are not listed.
+     * Workspaces, data collection endpoints and rules, components, metric alerts and action groups in a subscription,
+     * or in one of its resource groups. Diagnostic settings are extension resources and are not listed.
      */
     @Override
     public List<Map<String, Object>> indexEntries(ArmScope scope) {
@@ -323,17 +341,19 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
         Stream<Map<String, Object>> componentEntries = components.list(scope).stream()
                 .map(ArmResourceStore.Stored::value)
                 .map(ArmResources::indexEntry);
-        return Stream.concat(monitorResources, componentEntries).toList();
+        return Stream.of(monitorResources, componentEntries, metricAlerts.indexEntries(scope).stream(),
+                actionGroups.indexEntries(scope).stream())
+            .flatMap(entries -> entries)
+            .toList();
     }
 
     /**
-     * Returns true when the path contains an Azure diagnostic-settings extension resource
-     * ({@code /providers/microsoft.insights/diagnosticSettings[/{name}]}).
-     * The check is case-insensitive to match both the az CLI and SDKs.
+     * Returns true when the path addresses Azure diagnostic settings or their categories, extension resources of a
+     * resource or a subscription ({@code /providers/microsoft.insights/diagnosticSettings[/{name}]},
+     * {@code .../diagnosticSettingsCategories}). The check is case-insensitive to match both the az CLI and SDKs.
      */
     public static boolean isDiagnosticSettingsPath(String path) {
-        if (path == null) return false;
-        return DIAG_SETTINGS_PATTERN.matcher(path).find();
+        return DiagnosticSettings.matches(path);
     }
 
     /** The id of the resource {@code matched} addresses: the matched part of the path, in the client's casing. */
@@ -900,7 +920,7 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
             records = MAPPER.readValue(body, new TypeReference<List<Map<String, Object>>>() {});
         } catch (DecodedBodyTooLargeException e) {
             return Response.status(413).entity("Failed to parse request body as log records: " + e.getMessage()).build();
-        } catch (IOException e) {
+        } catch (IOException | JacksonException e) {
             return Response.status(400).entity("Failed to parse request body as log records: " + e.getMessage()).build();
         }
 
@@ -1047,7 +1067,7 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
     private byte[] toBytes(Object val) {
         try {
             return MAPPER.writeValueAsBytes(val);
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return new byte[0];
         }
     }
@@ -1056,7 +1076,7 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
     private Map<String, Object> parseStoredData(StoredObject obj) {
         try {
             return MAPPER.readValue(obj.data(), Map.class);
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return new HashMap<>();
         }
     }
@@ -1074,129 +1094,8 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
     // -------------------------------------------------------------------------
 
     private Response handleDiagnosticSettingsArm(AzureRequest req, String path, String method) {
-        Matcher m = DIAG_SETTINGS_PATTERN.matcher(path);
-        if (!m.find()) {
-            return Response.status(400).entity("Invalid diagnosticSettings path").build();
-        }
-        String resourceUri = m.group(1);
-        String settingsName = m.group(2);
-        Optional<ArmResourceId> target = ArmResourceId.parse(resourceUri);
-        if (target.isEmpty()) {
-            return Response.status(400).entity("Invalid diagnosticSettings path").build();
-        }
-
-        if ("GET".equals(method) && settingsName == null) {
-            // The settings extend one resource: the scope of their id is that resource's id
-            String targetKey = target.get().canonicalKey();
-            List<MonitorResource> settings = diagnosticSettings.all().stream()
-                .filter(stored -> stored.id().scope() != null && targetKey.equals(stored.id().scope().canonicalKey()))
-                .map(ArmResourceStore.Stored::value)
-                .toList();
-            return Response.ok(Map.of("value", settings)).type(MediaType.APPLICATION_JSON).build();
-        }
-
-        if (settingsName == null) {
-            return Response.status(400).entity("diagnosticSettings name is required for this operation").build();
-        }
-
-        ArmResourceId id = resourceId(m.group(0));
-
-        return switch (method) {
-            case "PUT" -> {
-                Map<String, Object> body = parseBody(req);
-                Object rawProps = body.get("properties");
-                if (rawProps != null && !(rawProps instanceof Map<?, ?>)) {
-                    yield Response.status(400).entity("'properties' must be an object").build();
-                }
-                Map<String, Object> props = bodyProperties(body);
-                Map<String, Object> settingProps = buildDiagnosticSettingsProperties(props, resourceUri);
-                MonitorResource setting = diagnosticSettings.createOrUpdate(id, existing -> new MonitorResource(
-                    existing.map(MonitorResource::id).orElse(id.id()),
-                    existing.map(MonitorResource::name).orElse(settingsName),
-                    DIAGNOSTIC_SETTINGS_TYPE, null, null, settingProps)).stored().value();
-
-                LOG.infof("Diagnostic settings configured: resource=%s name=%s", resourceUri, settingsName);
-                yield Response.ok(setting).type(MediaType.APPLICATION_JSON).build();
-            }
-            case "GET" -> {
-                Optional<ArmResourceStore.Stored<MonitorResource>> setting = diagnosticSettings.get(id);
-                if (setting.isEmpty()) {
-                    yield Response.status(404)
-                        .entity(Map.of("error", Map.of("code", "ResourceNotFound",
-                            "message", "Diagnostic settings '" + settingsName + "' not found")))
-                        .build();
-                }
-                yield Response.ok(setting.get().value()).type(MediaType.APPLICATION_JSON).build();
-            }
-            case "DELETE" -> {
-                diagnosticSettings.delete(id);
-                yield Response.ok().build();
-            }
-            default -> Response.status(405).build();
-        };
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> buildDiagnosticSettingsProperties(Map<String, Object> inputProps,
-                                                                   String resourceUri) {
-        Map<String, Object> props = new LinkedHashMap<>();
-
-        // Event Hub destination — the primary DSF audit log sink
-        Object ehRuleId = inputProps.get("eventHubAuthorizationRuleId");
-        if (ehRuleId != null) props.put("eventHubAuthorizationRuleId", ehRuleId);
-        Object ehName = inputProps.get("eventHubName");
-        if (ehName != null) props.put("eventHubName", ehName);
-
-        // Log Analytics workspace destination
-        Object workspaceId = inputProps.get("workspaceId");
-        if (workspaceId != null) props.put("workspaceId", workspaceId);
-
-        // Storage account destination
-        Object storageAccountId = inputProps.get("storageAccountId");
-        if (storageAccountId != null) props.put("storageAccountId", storageAccountId);
-
-        // Log categories — preserve as-is, defaulting to audit-log categories per resource type
-        List<Map<String, Object>> logs;
-        Object rawLogs = inputProps.get("logs");
-        if (rawLogs instanceof List<?> l) {
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> typed = (List<Map<String, Object>>) l;
-            logs = typed;
-        } else {
-            logs = defaultLogCategories(resourceUri);
-        }
-        props.put("logs", logs);
-
-        // Metrics — preserve as-is (DSF only uses logs)
-        Object metrics = inputProps.get("metrics");
-        props.put("metrics", metrics != null ? metrics : List.of());
-
-        return props;
-    }
-
-    private List<Map<String, Object>> defaultLogCategories(String resourceUri) {
-        String lc = resourceUri.toLowerCase();
-        List<String> categories;
-        if (lc.contains("microsoft.dbformysql")) {
-            categories = List.of("MySqlAuditLogs", "MySqlSlowLogs");
-        } else if (lc.contains("microsoft.dbformariadb")) {
-            categories = List.of("MySqlAuditLogs", "MySqlSlowLogs");
-        } else if (lc.contains("microsoft.dbforpostgresql")) {
-            categories = List.of("PostgreSQLLogs");
-        } else if (lc.contains("microsoft.sql")) {
-            categories = List.of("SQLSecurityAuditEvents", "SQLInsights", "AutomaticTuning");
-        } else {
-            categories = List.of("AuditEvent");
-        }
-        return categories.stream()
-            .map(cat -> {
-                Map<String, Object> log = new LinkedHashMap<>();
-                log.put("category", cat);
-                log.put("enabled", true);
-                log.put("retentionPolicy", Map.of("enabled", false, "days", 0));
-                return log;
-            })
-            .toList();
+        Map<String, Object> body = "PUT".equals(method) ? parseBody(req) : Map.of();
+        return new DiagnosticSettings(diagnosticSettings, config.strictDiagnosticSettings()).handle(path, method, body);
     }
 
     public synchronized void clear() {
@@ -1207,6 +1106,8 @@ public class MonitorHandler implements AzureServiceHandler, Resettable, ArmProvi
         diagnosticSettings.clear();
         components.clear();
         billingFeatures.clear();
+        metricAlerts.clear();
+        actionGroups.clear();
         store.clear();
         rulesByImmutableId = null;
         workspacesByCustomerId = null;

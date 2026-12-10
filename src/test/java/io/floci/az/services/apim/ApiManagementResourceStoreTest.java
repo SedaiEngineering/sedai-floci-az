@@ -1,11 +1,10 @@
 package io.floci.az.services.apim;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.InMemoryStorage;
-import io.floci.az.core.storage.PersistentStorage;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -52,7 +52,7 @@ class ApiManagementResourceStoreTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     private static String service(String sub, String rg, String name) {
@@ -194,7 +194,7 @@ class ApiManagementResourceStoreTest {
     void twoStoresOverOneBackendShareChildrenAndAClearEmptiesIt() {
         InMemoryStorage<String, StoredObject> disk = new InMemoryStorage<>();
         StorageFactory factory = mock(StorageFactory.class);
-        when(factory.create("apim-children")).thenReturn(disk);
+        when(factory.<StoredObject>create("apim-children")).thenReturn(disk);
 
         ApiManagementStore before = new ApiManagementStore(factory);
         before.apis().put("sub/rg/apim/s/apis/a", new LinkedHashMap<>(Map.of("name", "a", "_service", "s")));
@@ -261,7 +261,7 @@ class ApiManagementResourceStoreTest {
         PersistentStorage<String, StoredObject> backend = new PersistentStorage<>(file, STORED);
         backend.load();
         StorageFactory factory = mock(StorageFactory.class);
-        when(factory.create("apim-children")).thenReturn(backend);
+        when(factory.<StoredObject>create("apim-children")).thenReturn(backend);
         return new ApiManagementStore(factory);
     }
 }

@@ -11,6 +11,7 @@ Compatible with the `azure-mgmt-containerservice` SDK, the `az aks` CLI, Terrafo
 
 - **Clusters**: CreateOrUpdate, Get, Delete, List (by subscription and by resource group), UpdateTags
 - **Agent pools**: List, Get, CreateOrUpdate, Delete
+- **Cluster properties**: each agent pool's `type` (`VirtualMachineScaleSets` unless the request names another) and the cluster's `networkProfile` are returned on every read, the profile with the defaults Azure fills in (Azure CNI Overlay when no plugin is named, the `azure` dataplane for the `azure` plugin, network policy `none` or `cilium` on the cilium dataplane, `podCidr` `10.244.0.0/16` for kubenet and Azure CNI Overlay, `serviceCidr` `10.0.0.0/16`, `dnsServiceIP` `10.0.0.10`, `outboundType` `loadBalancer`, a `standard` load balancer, IPv4; a dual-stack cluster also gets an IPv6 unique local `/64` for pods and `/108` for services). A cluster PUT keeps the stored network settings it leaves out. They are recorded only: k3s runs its own networking whatever the profile says
 - **Credentials**: `listClusterAdminCredential` and `listClusterUserCredential` return a base64-encoded kubeconfig, named `clusterAdmin` and `clusterUser` as in Azure (azurerm reads `kube_config` from the `clusterUser` entry)
 - **Real k3s mode**: a privileged k3s container starts per cluster; kubeconfig with real CA is extracted and returned
 - **Mocked mode**: clusters transition immediately to `Succeeded` with a synthetic kubeconfig; no Docker required
@@ -240,7 +241,7 @@ floci-az:
     aks:
       enabled: true
       mocked: false             # true = no Docker; false = real k3s (default)
-      default-image: "rancher/k3s:latest"
+      default-image: "rancher/k3s:v1.37.2-k3s1"
       api-server-base-port: 6443
       api-server-max-port: 7443
       keep-running-on-shutdown: false
@@ -250,7 +251,7 @@ floci-az:
 |---|---|---|
 | `FLOCI_AZ_SERVICES_AKS_ENABLED` | `true` | Enable or disable the AKS service |
 | `FLOCI_AZ_SERVICES_AKS_MOCKED` | `false` | `true` = skip Docker, synthetic kubeconfig |
-| `FLOCI_AZ_SERVICES_AKS_DEFAULT_IMAGE` | `rancher/k3s:latest` | k3s Docker image |
+| `FLOCI_AZ_SERVICES_AKS_DEFAULT_IMAGE` | `rancher/k3s:v1.37.2-k3s1` | k3s Docker image |
 | `FLOCI_AZ_SERVICES_AKS_API_SERVER_BASE_PORT` | `6443` | Start of host port range for k3s API servers |
 | `FLOCI_AZ_SERVICES_AKS_API_SERVER_MAX_PORT` | `7443` | End of host port range for k3s API servers |
 | `FLOCI_AZ_SERVICES_AKS_KEEP_RUNNING_ON_SHUTDOWN` | `false` | Leave k3s containers running when floci-az stops. Deleting a cluster always removes its container and volume |

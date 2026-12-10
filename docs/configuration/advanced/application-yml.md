@@ -13,8 +13,7 @@ floci-az:
   # hostname: myhost.internal
 
   auth:
-    # Not enforced yet: every value, strict included, accepts any credentials
-    # without SharedKey signature validation (see the note below the table).
+    # Not enforced yet: every value behaves like dev (see the note below the table).
     mode: dev
 
   # Azure parity level: compat (default) | azure | strict. Each override
@@ -76,7 +75,7 @@ floci-az:
   dns:
     # When floci-az runs inside Docker, an embedded DNS server starts on UDP/53
     # and is injected into every Azure Functions container as their resolver.
-    # It resolves *.hostname (above) and any extra suffixes to floci-az's
+    # It resolves *.localhost.floci.io, *.hostname (above) and any extra suffixes to floci-az's
     # Docker-network IP so virtual-hosted URLs work from inside function containers.
     # extra-suffixes:
     #   - myapp.internal
@@ -120,6 +119,11 @@ floci-az:
       mocked: true
       dns-suffix: azurecontainerapps.io
       ingress-timeout-seconds: 60
+    app-service:
+      enabled: true
+      mocked: true
+      start-timeout-seconds: 60
+      request-timeout-seconds: 230
     search:
       enabled: true
       engine:
@@ -129,6 +133,15 @@ floci-az:
         image: solr:10.1.0-slim
         heap: 256m
         start-timeout-seconds: 120
+      vectorizer:
+        # Turns the text and images of vector queries into vectors. mock: deterministic vectors from
+        # the text or the image's bytes. proxy: the text of azureOpenAI vectorizers goes to proxy-url.
+        mode: mock
+        # proxy-url: http://localhost:11434/v1   # an OpenAI-compatible base URL
+        # proxy-api-key: ...                     # sent as Authorization: Bearer
+        # proxy-model: nomic-embed-text          # default: the vectorizer's modelName or deploymentId
+        timeout-seconds: 30
+        allow-private-image-urls: false   # true: imageUrl queries may fetch from loopback and private addresses
 ```
 
 ## Key Environment Variables
@@ -157,21 +170,28 @@ floci-az:
 | `FLOCI_AZ_SERVICES_BLOB_HIERARCHICAL_NAMESPACE_ACCOUNTS` | `devstoreaccount1` | Comma-separated accounts with hierarchical namespace enabled by default |
 | `FLOCI_AZ_SERVICES_APP_CONFIG_ENABLED` | `true` | Enable/disable App Configuration |
 | `FLOCI_AZ_SERVICES_CONTAINER_APPS_MOCKED` | `true` | Keep Container Apps ARM state without Docker runtimes |
+| `FLOCI_AZ_SERVICES_APP_SERVICE_MOCKED` | `true` | Keep App Service sites as ARM state without running their containers |
 | `FLOCI_AZ_SERVICES_FUNCTIONS_CODE_PATH` | `~/.floci-az/functions` | Function code directory |
 | `FLOCI_AZ_SERVICES_SEARCH_ENGINE_ENABLED` | `true` | Run Azure AI Search queries in the Solr sidecar; `false` never pulls or starts it, and searches answer `503` |
 | `FLOCI_AZ_SERVICES_SEARCH_ENGINE_IMAGE` | `solr:10.1.0-slim` | Solr image of the AI Search sidecar |
 | `FLOCI_AZ_SERVICES_SEARCH_ENGINE_HEAP` | `256m` | JVM heap of the AI Search sidecar |
 | `FLOCI_AZ_SERVICES_SEARCH_ENGINE_START_TIMEOUT_SECONDS` | `120` | How long a search waits for the sidecar to start, the image pull included |
+| `FLOCI_AZ_SERVICES_SEARCH_VECTORIZER_MODE` | `mock` | How AI Search vectorizes the text and images of vector queries: `mock`, or `proxy` to send the text of `azureOpenAI` vectorizers to an OpenAI-compatible endpoint |
+| `FLOCI_AZ_SERVICES_SEARCH_VECTORIZER_PROXY_URL` | unset | Base URL of the OpenAI-compatible endpoint (`{url}/embeddings`) |
+| `FLOCI_AZ_SERVICES_SEARCH_VECTORIZER_PROXY_API_KEY` | unset | Sent to the proxy as `Authorization: Bearer` |
+| `FLOCI_AZ_SERVICES_SEARCH_VECTORIZER_PROXY_MODEL` | unset | Model to ask the proxy for; by default the vectorizer's own |
+| `FLOCI_AZ_SERVICES_SEARCH_VECTORIZER_TIMEOUT_SECONDS` | `30` | How long an embedding call or an image download may take |
+| `FLOCI_AZ_SERVICES_SEARCH_VECTORIZER_ALLOW_PRIVATE_IMAGE_URLS` | `false` | Let `imageUrl` vector queries, and the redirects they follow, fetch from loopback, private and link-local addresses, which Azure cannot reach |
 | `FLOCI_AZ_DOCKER_DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker daemon socket |
 | `FLOCI_AZ_DOCKER_ENDPOINT_MODE` | `auto` | How sidecar containers are addressed: `auto` (container name or IP and internal port inside Docker, `localhost` and the published port otherwise) or `published` (the Docker daemon's host and the published port, for remote daemons such as docker-in-docker or kubedock) |
 | `FLOCI_AZ_DOCKER_RESOURCE_NAMESPACE` | _(unset)_ | Namespace inserted into the name of every container and volume floci-az creates (`floci-az-<ns>-...`) and added as the `floci_namespace` label, so parallel emulator instances on one Docker host don't collide |
 
-`auth.mode` is not read by any service today. Setting it to `strict` does not turn on SharedKey
-or SAS signature validation: requests are accepted exactly as in `dev`. The one signature floci-az
-does check, the Blob service SAS, is validated against the per-account keys below whatever
-`auth.mode` says.
+`auth.mode` is not read by any service today. Setting it to `strict` does not turn on Shared Key
+signature validation: `parity-overrides.strict-storage-keys` does. Every SAS the Blob service serves
+is validated against the account's keys whatever either setting says
+([Account keys](../../services/blob.md#account-keys)).
 
-Blob service SAS signing keys are configured per account (independent of `auth.mode`):
+An account's `key1` is configured per account (independent of `auth.mode`); its `key2` is random:
 
 ```yaml
 floci-az:

@@ -1,15 +1,16 @@
 package io.floci.az.services.monitor;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -28,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("Monitor: workspaces, data collection rules and diagnostic settings in the ARM resource store")
 class MonitorResourceStoreTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String API = "?api-version=2022-10-01";
     private static final String GROUP = "/subscriptions/Sub-Monitor/resourceGroups/RG-Monitor";
     private static final String LEGACY_GROUP = "/subscriptions/Sub-Legacy/resourceGroups/RG-Legacy";
@@ -39,7 +40,7 @@ class MonitorResourceStoreTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     private static void putLegacy(StorageBackend<String, StoredObject> backend, String key, Object value)

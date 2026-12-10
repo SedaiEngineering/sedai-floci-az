@@ -1,13 +1,17 @@
 package io.floci.az.services;
 
+import io.floci.az.services.table.TableServiceHandler;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.Response;
+import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -23,15 +27,20 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @QuarkusTest
 public class TableServiceTest {
 
     private static final String ACCOUNT = "devstoreaccount1-table";
 
+    @Inject
+    TableServiceHandler tables;
+
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     @Test
@@ -774,6 +783,23 @@ public class TableServiceTest {
             + entityJson + "\r\n";
     }
 
+    @Test
+    void aSasOutsideItsTimeWindowIsStillServedByDefault() {
+        String hourAgo = Instant.now().minusSeconds(3600).toString();
+        String inAnHour = Instant.now().plusSeconds(3600).toString();
+
+        given()
+            .queryParam("sv", "2022-11-02").queryParam("sp", "r")
+            .queryParam("se", hourAgo).queryParam("sig", "c2lnbmF0dXJl")
+            .when().get("/{account}/Tables", ACCOUNT)
+            .then().statusCode(200);
+        given()
+            .queryParam("sv", "2022-11-02").queryParam("sp", "r")
+            .queryParam("st", inAnHour).queryParam("se", inAnHour).queryParam("sig", "c2lnbmF0dXJl")
+            .when().get("/{account}/Tables", ACCOUNT)
+            .then().statusCode(200);
+    }
+
     private static Response submitBatch(String... operations) {
         String changeset = "changeset_test";
         StringBuilder body = new StringBuilder()
@@ -788,5 +814,42 @@ public class TableServiceTest {
             .contentType("multipart/mixed; boundary=batch_test")
             .body(body.toString().getBytes(StandardCharsets.UTF_8))
             .when().post("/{account}/$batch", ACCOUNT);
+    }
+
+    // ── In-process reads (TableServiceHandler.tableExists and entities, read by other services) ──
+
+    @Test
+    void everyEntityIsReadInProcessByPartitionAndRowKeyWithItsTimestamp() {
+        createInProcessTable();
+
+        List<Map<String, Object>> entities = tables.entities("devstoreaccount1", "Hotels", null);
+
+        assertEquals(List.of("p1/a", "p1/b", "p2/a"),
+                entities.stream().map(e -> e.get("PartitionKey") + "/" + e.get("RowKey")).toList());
+        assertTrue(String.valueOf(entities.getFirst().get("Timestamp"))
+                .matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z"));
+        assertEquals("Edm.Int64", entities.getFirst().get("Rating@odata.type"));
+    }
+
+    @Test
+    void aFilterKeepsTheMatchingEntitiesReadInProcess() {
+        createInProcessTable();
+
+        assertEquals(List.of("p1/a", "p2/a"), tables.entities("devstoreaccount1", "Hotels", "Rating ge 4").stream()
+                .map(e -> e.get("PartitionKey") + "/" + e.get("RowKey")).toList());
+        assertTrue(tables.tableExists("devstoreaccount1", "Hotels"));
+        assertFalse(tables.tableExists("devstoreaccount1", "Missing"));
+        assertTrue(tables.entities("devstoreaccount1", "Missing", null).isEmpty());
+    }
+
+    private static void createInProcessTable() {
+        given().contentType("application/json").body("{\"TableName\":\"Hotels\"}")
+                .when().post("/{account}/Tables", ACCOUNT).then().statusCode(201);
+        for (String entity : List.of("{\"PartitionKey\":\"p2\",\"RowKey\":\"a\",\"Rating\":4}",
+                "{\"PartitionKey\":\"p1\",\"RowKey\":\"b\",\"Rating\":2}",
+                "{\"PartitionKey\":\"p1\",\"RowKey\":\"a\",\"Rating\":5,\"Rating@odata.type\":\"Edm.Int64\"}")) {
+            given().contentType("application/json").body(entity)
+                    .when().post("/{account}/Hotels", ACCOUNT).then().statusCode(201);
+        }
     }
 }

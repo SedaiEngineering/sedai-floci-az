@@ -2,8 +2,9 @@
 # Optional with defaults it sends and compares, where 3.x (the provider the rest of this suite runs)
 # has them Optional+Computed. Kept apart from ../main.tf so the main suite stays on 3.x.
 #
-# App Service plans (Microsoft.Web/serverFarms) also run here, so the plan-after-apply check covers
-# azurerm_service_plan under the provider version most new configurations use.
+# App Service plans (Microsoft.Web/serverFarms) and a container web app also run here, so the plan-after-apply check
+# covers azurerm_service_plan and azurerm_linux_web_app under the provider version most new configurations use. MySQL flexible server runs
+# here for the same reason.
 
 terraform {
   required_providers {
@@ -111,4 +112,112 @@ resource "azurerm_service_plan" "elastic" {
   os_type                      = "Linux"
   sku_name                     = "EP1"
   maximum_elastic_worker_count = 3
+}
+
+# A Linux web app running a container image (Microsoft.Web/sites with linuxFxVersion DOCKER|<image>). With
+# app-service.mocked=false the emulator runs the image on the site's hostname, which the bats suite calls.
+resource "azurerm_service_plan" "web4" {
+  name                = "floci-test-plan-b1"
+  resource_group_name = azurerm_resource_group.web4.name
+  location            = azurerm_resource_group.web4.location
+  os_type             = "Linux"
+  sku_name            = "B1"
+}
+
+resource "azurerm_linux_web_app" "web4" {
+  name                = "floci-test-web4"
+  resource_group_name = azurerm_resource_group.web4.name
+  location            = azurerm_resource_group.web4.location
+  service_plan_id     = azurerm_service_plan.web4.id
+
+  site_config {
+    always_on        = false
+    app_command_line = "-listen=:5678 -text=hello-from-floci-test-web4"
+
+    application_stack {
+      docker_image_name   = "hashicorp/http-echo:latest"
+      docker_registry_url = "https://index.docker.io"
+    }
+  }
+
+  app_settings = {
+    WEBSITES_PORT = "5678"
+  }
+
+  connection_string {
+    name  = "orders"
+    type  = "SQLAzure"
+    value = "Server=floci-test;Database=orders"
+  }
+}
+
+output "web4_default_hostname" {
+  value = azurerm_linux_web_app.web4.default_hostname
+}
+
+# azurerm dereferences storage.autoGrow, autoIoScaling and logOnDisk on every read, so a server answered without
+# them crashes the provider. The non-default values check that each one is stored.
+resource "azurerm_mysql_flexible_server" "mysql4" {
+  name                   = "floci-test-mysql4"
+  resource_group_name    = azurerm_resource_group.sb4.name
+  location               = azurerm_resource_group.sb4.location
+  version                = "8.0.21"
+  administrator_login    = "mysqladmin"
+  administrator_password = "FlociAz_Strong123!"
+  sku_name               = "B_Standard_B1ms"
+  backup_retention_days  = 1
+
+  storage {
+    size_gb           = 32
+    auto_grow_enabled = false
+  }
+
+  maintenance_window {
+    day_of_week  = 3
+    start_hour   = 2
+    start_minute = 30
+  }
+}
+
+# Azure OpenAI (Microsoft.CognitiveServices 2026-03-01 under azurerm 4.x): an account with a custom subdomain, whose
+# endpoint and key an application reads, and a model deployment on it. azurerm purges the soft-deleted account on
+# destroy (purge_soft_delete_on_destroy defaults to true), so the destroy goes through DeletedAccounts_Purge.
+resource "azurerm_resource_group" "aoai4" {
+  name     = "floci-test-aoai4-rg"
+  location = "eastus"
+}
+
+resource "azurerm_cognitive_account" "aoai4" {
+  name                  = "floci-test-aoai4"
+  resource_group_name   = azurerm_resource_group.aoai4.name
+  location              = azurerm_resource_group.aoai4.location
+  kind                  = "OpenAI"
+  sku_name              = "S0"
+  custom_subdomain_name = "floci-test-aoai4"
+  tags                  = { env = "floci-test" }
+}
+
+resource "azurerm_cognitive_deployment" "aoai4" {
+  name                 = "chat"
+  cognitive_account_id = azurerm_cognitive_account.aoai4.id
+
+  model {
+    format  = "OpenAI"
+    name    = "gpt-4o-mini"
+    version = "2024-07-18"
+  }
+
+  sku {
+    name     = "Standard"
+    capacity = 1
+  }
+}
+
+output "aoai4_endpoint" {
+  value = azurerm_cognitive_account.aoai4.endpoint
+}
+
+output "aoai4_primary_access_key" {
+  value     = azurerm_cognitive_account.aoai4.primary_access_key
+  sensitive = true
 }

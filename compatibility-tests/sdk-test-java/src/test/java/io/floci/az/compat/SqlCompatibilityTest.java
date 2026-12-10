@@ -55,7 +55,8 @@ class SqlCompatibilityTest {
     private static final String RG     = "compat-rg";
     private static final String SERVER = "compat-sql-server";
     private static final String DB     = "compat-db";
-    private static final String LOGIN  = "sa";
+    // A named login, as Azure requires: floci-az must create it inside SQL Server.
+    private static final String LOGIN  = "flociadmin";
     private static final String PWD    = "FlociAz_Strong123!";
 
     private static final String ARM_BASE =
@@ -82,7 +83,7 @@ class SqlCompatibilityTest {
             .build();
 
         // Reset emulator state to ensure a clean slate
-        send("POST", BASE + "/_admin/reset", null);
+        send("POST", BASE + "/_floci/state/reset", null);
 
         // PUT the logical server — managed container startup continues asynchronously.
         String serverBody = String.format(
@@ -223,15 +224,11 @@ class SqlCompatibilityTest {
     void jdbcDdlAndDml() throws Exception {
         assumeTrue(appJdbcUrl != null, "createDatabase test did not set appJdbcUrl — skipping");
 
-        // The emulator registers the database in state but does NOT execute CREATE DATABASE
-        // inside the SQL Server container — that is the responsibility of the application
-        // (Flyway, Liquibase, EF Core migrations, etc.).  We create it here to simulate
-        // what a migration tool would do on first deploy.
+        // The ARM PUT created the database inside SQL Server, as Azure does: connect to it straight away.
         try (Connection master = DriverManager.getConnection(masterJdbcUrl);
-             Statement init = master.createStatement()) {
-            master.setAutoCommit(true);
-            init.execute("IF DB_ID('" + DB + "') IS NULL "
-                + "CREATE DATABASE [" + DB + "] COLLATE SQL_Latin1_General_CP1_CI_AS");
+             Statement st = master.createStatement();
+             ResultSet rs = st.executeQuery("SELECT DB_ID('" + DB + "')")) {
+            assertTrue(rs.next() && rs.getObject(1) != null, "the ARM PUT should have created database " + DB);
         }
 
         try (Connection conn = DriverManager.getConnection(appJdbcUrl)) {
@@ -360,11 +357,17 @@ class SqlCompatibilityTest {
             ARM_BASE + "/servers/" + SERVER + "/databases/" + DB + "?api-version=2021-11-01",
             null);
         assertEquals(404, getResp.statusCode());
+
+        try (Connection master = DriverManager.getConnection(masterJdbcUrl);
+             Statement st = master.createStatement();
+             ResultSet rs = st.executeQuery("SELECT DB_ID('" + DB + "')")) {
+            assertTrue(rs.next() && rs.getObject(1) == null, "the ARM DELETE should have dropped database " + DB);
+        }
     }
 
     @Test
     @Order(80)
-    @DisplayName("_admin/reset wipes all SQL state (server + databases gone, container stopped)")
+    @DisplayName("/_floci/state/reset wipes all SQL state (server + databases gone, container stopped)")
     void adminResetClearsSqlState() throws Exception {
         // Precondition: server created in @BeforeAll must still exist
         HttpResponse<String> before = send("GET",
@@ -379,9 +382,9 @@ class SqlCompatibilityTest {
             "master db should exist before reset: " + masterBefore.body());
 
         // ── Reset ──────────────────────────────────────────────────────────────
-        HttpResponse<String> resetResp = send("POST", BASE + "/_admin/reset", null);
-        assertEquals(204, resetResp.statusCode(),
-            "/_admin/reset should return 204: " + resetResp.body());
+        HttpResponse<String> resetResp = send("POST", BASE + "/_floci/state/reset", null);
+        assertEquals(200, resetResp.statusCode(),
+            "/_floci/state/reset should return 200: " + resetResp.body());
 
         // ── Verify server is gone ──────────────────────────────────────────────
         HttpResponse<String> afterServer = send("GET",

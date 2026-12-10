@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
-# Service Bus under azurerm 4.x (Microsoft.ServiceBus 2024-01-01): apply, then a plan with no changes.
+# Service Bus under azurerm 4.x (Microsoft.ServiceBus 2024-01-01), and the other resources of ../azurerm4/main.tf:
+# apply, then a plan with no changes.
 
 setup_file() {
     load 'test_helper/common-setup'
@@ -31,7 +32,7 @@ setup() {
     load 'test_helper/common-setup'
 }
 
-@test "azurerm 4.x: a plan after apply shows no Service Bus changes" {
+@test "azurerm 4.x: a plan after apply shows no changes" {
     cd "$TF_DIR/azurerm4"
     run terraform plan -detailed-exitcode -input=false -no-color
     echo "$output" | grep -E '^\s+[~+-]|must be replaced|will be updated' >&3 || true
@@ -68,4 +69,74 @@ setup() {
     assert_success
     assert_equal "$(echo "$output" | jq -r '.sku.name')" "EP1"
     assert_equal "$(echo "$output" | jq -r '.properties.maximumElasticWorkerCount')" "3"
+}
+
+@test "azurerm 4.x: the Azure OpenAI account answers its subdomain endpoint" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/floci-test-aoai4-rg/providers/Microsoft.CognitiveServices/accounts/floci-test-aoai4?api-version=2026-03-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.kind')" "OpenAI"
+    assert_equal "$(echo "$output" | jq -r '.properties.provisioningState')" "Succeeded"
+    assert_equal "$(echo "$output" | jq -r '.properties.endpoint')" "https://floci-test-aoai4.openai.azure.com/"
+
+    run terraform -chdir="$TF_DIR/azurerm4" output -raw aoai4_endpoint
+    assert_success
+    assert_output "https://floci-test-aoai4.openai.azure.com/"
+}
+
+@test "azurerm 4.x: the Azure OpenAI primary key is the one the account lists" {
+    run curl -sf -X POST -H "Authorization: Bearer fake" \
+        "${FLOCI_AZ_ENDPOINT}/subscriptions/${SUB_ID}/resourceGroups/floci-test-aoai4-rg/providers/Microsoft.CognitiveServices/accounts/floci-test-aoai4/listKeys?api-version=2026-03-01"
+    assert_success
+    listed="$(echo "$output" | jq -r '.key1')"
+    run terraform -chdir="$TF_DIR/azurerm4" output -raw aoai4_primary_access_key
+    assert_success
+    assert_equal "$output" "$listed"
+}
+
+@test "azurerm 4.x: the model deployment keeps its model and capacity" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/floci-test-aoai4-rg/providers/Microsoft.CognitiveServices/accounts/floci-test-aoai4/deployments/chat?api-version=2026-03-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.model.name')" "gpt-4o-mini"
+    assert_equal "$(echo "$output" | jq -r '.sku.capacity')" "1"
+    assert_equal "$(echo "$output" | jq -r '.properties.currentCapacity')" "1"
+}
+
+@test "azurerm 4.x: destroying the Azure OpenAI account purges it" {
+    cd "$TF_DIR/azurerm4"
+    run terraform destroy -auto-approve -input=false -no-color \
+        -target=azurerm_cognitive_deployment.aoai4 -target=azurerm_cognitive_account.aoai4
+    assert_success
+    assert_output --partial "azurerm_cognitive_account.aoai4: Destruction complete"
+
+    run arm_get "subscriptions/${SUB_ID}/providers/Microsoft.CognitiveServices/locations/eastus/resourceGroups/floci-test-aoai4-rg/deletedAccounts/floci-test-aoai4?api-version=2026-03-01"
+    assert_failure
+}
+
+@test "azurerm 4.x: the container web app reads back its image, command, settings and connection string" {
+    local site="subscriptions/${SUB_ID}/resourceGroups/floci-test-web4-rg/providers/Microsoft.Web/sites/floci-test-web4"
+    run arm_get "${site}/config/web?api-version=2023-12-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.linuxFxVersion')" "DOCKER|index.docker.io/hashicorp/http-echo:latest"
+    assert_equal "$(echo "$output" | jq -r '.properties.appCommandLine')" "-listen=:5678 -text=hello-from-floci-test-web4"
+
+    run curl -sf -X POST -H "Authorization: Bearer fake" \
+        "${FLOCI_AZ_ENDPOINT}/${site}/config/appsettings/list?api-version=2023-12-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.WEBSITES_PORT')" "5678"
+
+    run curl -sf -X POST -H "Authorization: Bearer fake" \
+        "${FLOCI_AZ_ENDPOINT}/${site}/config/connectionstrings/list?api-version=2023-12-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.orders.type')" "SQLAzure"
+}
+
+# The emulator runs with app-service.mocked=false, so the first request pulls and starts the site's image.
+@test "azurerm 4.x: the container web app answers on its default hostname" {
+    run terraform -chdir="$TF_DIR/azurerm4" output -raw web4_default_hostname
+    assert_success
+    assert_output "floci-test-web4.azurewebsites.net"
+
+    run curl -sf --max-time 300 -H "Host: floci-test-web4.azurewebsites.net" "${FLOCI_AZ_ENDPOINT}/"
+    assert_success
+    assert_output --partial "hello-from-floci-test-web4"
 }

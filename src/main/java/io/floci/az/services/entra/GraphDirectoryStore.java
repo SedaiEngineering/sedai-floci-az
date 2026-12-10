@@ -1,16 +1,9 @@
 package io.floci.az.services.entra;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.az.config.EmulatorConfig;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.entra.EntraModels.AppRegistration;
 import io.floci.az.services.entra.EntraModels.ClientSecret;
 import io.floci.az.services.entra.EntraModels.Group;
@@ -18,14 +11,21 @@ import io.floci.az.services.entra.EntraModels.GroupMembership;
 import io.floci.az.services.entra.EntraModels.ServicePrincipal;
 import io.floci.az.services.entra.EntraModels.User;
 import io.floci.az.services.entra.SecretHasher.SecretHash;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBatch;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.runtime.Startup;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -103,7 +103,7 @@ public class GraphDirectoryStore implements Resettable {
     private final StorageBackend<String, StoredObject> store;
     private final String defaultTenantId;
     private final String seedFile;
-    private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @Inject
     public GraphDirectoryStore(StorageFactory storageFactory, EmulatorConfig config) {
@@ -168,7 +168,7 @@ public class GraphDirectoryStore implements Resettable {
                 doomed.add(key);
             }
         }
-        store.applyBatch(Map.of(), doomed);
+        store.apply(StorageBatch.of(Map.of(), doomed));
         seed();
     }
 
@@ -229,7 +229,7 @@ public class GraphDirectoryStore implements Resettable {
             }
         }
         previous.ifPresent(located -> deletes.addAll(staleKeys(located, set, puts.keySet())));
-        store.applyBatch(puts, deletes);
+        store.apply(StorageBatch.of(puts, deletes));
     }
 
     /** Deletes an object (from whichever layout holds it), its alternate keys and its outgoing links. */
@@ -248,7 +248,7 @@ public class GraphDirectoryStore implements Resettable {
         if (isDefaultTenant(tenantId) && set == DirectoryEntitySet.GROUPS) {
             deletes.add(LEGACY_MEMBERSHIP_PREFIX + id);
         }
-        store.applyBatch(Map.of(), deletes);
+        store.apply(StorageBatch.of(Map.of(), deletes));
         return true;
     }
 
@@ -307,7 +307,7 @@ public class GraphDirectoryStore implements Resettable {
                 stored(key, new DirectoryLinks(tenantId, sourceId, navigation, List.copyOf(targets))));
         Set<String> deletes = current.filter(LocatedLinks::legacy).map(located -> Set.of(located.key()))
                 .orElse(Set.of());
-        store.applyBatch(puts, deletes);
+        store.apply(StorageBatch.of(puts, deletes));
     }
 
     private Optional<LocatedLinks> locateLinks(String tenantId, String sourceId, String navigation) {
@@ -490,7 +490,7 @@ public class GraphDirectoryStore implements Resettable {
     private ObjectNode withHashedSecrets(ObjectNode props) {
         ObjectNode copy = props.deepCopy();
         if (copy.get(PASSWORD_PROFILE) instanceof ObjectNode profile && profile.hasNonNull("password")) {
-            SecretHash hash = SecretHasher.hash(profile.get("password").asText());
+            SecretHash hash = SecretHasher.hash(profile.get("password").asString());
             profile.remove("password");
             profile.set(SECRET_HASH, mapper.valueToTree(hash));
         }
@@ -498,7 +498,7 @@ public class GraphDirectoryStore implements Resettable {
         if (credentials instanceof ArrayNode array) {
             for (JsonNode element : array) {
                 if (element instanceof ObjectNode credential && credential.hasNonNull(SECRET_TEXT)) {
-                    SecretHash hash = SecretHasher.hash(credential.get(SECRET_TEXT).asText());
+                    SecretHash hash = SecretHasher.hash(credential.get(SECRET_TEXT).asString());
                     credential.remove(SECRET_TEXT);
                     credential.set(SECRET_HASH, mapper.valueToTree(hash));
                 }
@@ -551,16 +551,16 @@ public class GraphDirectoryStore implements Resettable {
     private <T> T parse(StoredObject stored, Class<T> type) {
         try {
             return mapper.readValue(stored.data(), type);
-        } catch (IOException e) {
-            throw new UncheckedIOException(new IOException("Corrupt directory record: " + stored.key(), e));
+        } catch (JacksonException e) {
+            throw new IllegalStateException("Corrupt directory record: " + stored.key(), e);
         }
     }
 
     private StoredObject stored(String key, Object value) {
         try {
             return storedBytes(key, mapper.writeValueAsBytes(value));
-        } catch (IOException e) {
-            throw new UncheckedIOException(new IOException("Failed to write directory record: " + key, e));
+        } catch (JacksonException e) {
+            throw new IllegalStateException("Failed to write directory record: " + key, e);
         }
     }
 

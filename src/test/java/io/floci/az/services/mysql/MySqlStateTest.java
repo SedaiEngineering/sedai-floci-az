@@ -1,12 +1,10 @@
 package io.floci.az.services.mysql;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.InMemoryStorage;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -18,6 +16,9 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for {@link MySqlState} — pure in-memory CRUD, no Quarkus, no Docker.
@@ -34,12 +35,9 @@ class MySqlStateTest {
 
     /** A factory whose every store is {@code backend}. */
     static StorageFactory over(StorageBackend<String, StoredObject> backend) {
-        return new StorageFactory(null) {
-            @Override
-            public synchronized StorageBackend<String, StoredObject> create(String serviceName) {
-                return backend;
-            }
-        };
+        StorageFactory factory = mock(StorageFactory.class);
+        when(factory.<StoredObject>create(anyString())).thenReturn(backend);
+        return factory;
     }
 
     private MySqlState.ServerEntry server(String name) {
@@ -211,8 +209,7 @@ class MySqlStateTest {
         InMemoryStorage<String, StoredObject> backend = new InMemoryStorage<>();
         new MySqlState(over(backend)).putServer(server("Canonical1"));
         MySqlState.ServerEntry legacy = server("Legacy1", "sub-legacy", "rg-legacy");
-        byte[] data = new ObjectMapper().registerModule(new JavaTimeModule())
-            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).writeValueAsBytes(legacy);
+        byte[] data = JacksonConfig.isoDateMapper().writeValueAsBytes(legacy);
         backend.put("legacy1", new StoredObject("legacy1", data, Map.of(), Instant.now(), "legacy1"));
 
         MySqlState restarted = new MySqlState(over(backend));

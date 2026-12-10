@@ -1,8 +1,12 @@
 package io.floci.az.core.arm;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.core.AzureRequest;
+import io.floci.az.core.JacksonConfig;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,7 +16,10 @@ import java.util.Map;
 /** JSON request-body helpers shared by ARM-style handlers. */
 public final class ArmJson {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
+    /** A reader that also refuses anything after the body's JSON value: {@code {"a": 1} x}. */
+    private static final ObjectReader STRICT_READER = MAPPER.readerFor(Map.class)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     private ArmJson() {
     }
@@ -39,7 +46,7 @@ public final class ArmJson {
                 return Map.of();
             }
             parsed = MAPPER.readValue(body, Map.class);
-        } catch (IOException e) {
+        } catch (JacksonException | IOException e) {
             return Map.of();
         }
         if (parsed == null) {
@@ -59,7 +66,7 @@ public final class ArmJson {
         }
         try {
             return MAPPER.readValue(body, new TypeReference<>() {});
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return new LinkedHashMap<>();
         }
     }
@@ -67,26 +74,36 @@ public final class ArmJson {
     /** The message of the {@link InvalidBodyException} for a body that is the JSON literal {@code null}. */
     public static final String NULL_BODY = "The request body is the JSON literal null.";
 
+    /** The most a strictly parsed body may hold; past it the body is refused unread, as the document batches are. */
+    public static final int MAX_STRICT_BODY_BYTES = 16 * 1024 * 1024;
+
+    /** The message of the {@link InvalidBodyException} for a body larger than {@link #MAX_STRICT_BODY_BYTES}. */
+    public static final String TOO_LARGE = "The request body is larger than " + MAX_STRICT_BODY_BYTES + " bytes.";
+
     /**
-     * Parses the body strictly: an absent body yields an empty map, a malformed one
-     * throws {@link InvalidBodyException} (real ARM answers {@code 400 InvalidRequestContent}).
+     * Parses the body strictly: an absent body yields an empty map; a malformed one, one with anything after its
+     * JSON value, and one larger than {@link #MAX_STRICT_BODY_BYTES} throw {@link InvalidBodyException} (real ARM
+     * answers {@code 400 InvalidRequestContent}).
      */
     @SuppressWarnings("unchecked")
     public static Map<String, Object> parseBodyStrict(AzureRequest req) {
         InputStream body = req.bodyStream();
         byte[] bytes;
         try {
-            bytes = body == null ? new byte[0] : body.readAllBytes();
+            bytes = body == null ? new byte[0] : body.readNBytes(MAX_STRICT_BODY_BYTES + 1);
         } catch (IOException e) {
             throw new InvalidBodyException(e);
+        }
+        if (bytes.length > MAX_STRICT_BODY_BYTES) {
+            throw new InvalidBodyException(new IOException(TOO_LARGE));
         }
         if (bytes.length == 0) {
             return Map.of();
         }
         Map<String, Object> parsed;
         try {
-            parsed = MAPPER.readValue(bytes, Map.class);
-        } catch (IOException e) {
+            parsed = STRICT_READER.readValue(bytes);
+        } catch (JacksonException e) {
             throw new InvalidBodyException(e);
         }
         if (parsed == null) {

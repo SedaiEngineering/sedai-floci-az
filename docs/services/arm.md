@@ -33,12 +33,15 @@ Managed Identity, and the other `Microsoft.*` providers).
   `tags` and `managedBy` are kept; accepts both `resourceGroups` and the lowercase `resourcegroups`
   spelling. See [Resource groups](#resource-groups)
 - **Storage accounts**: an ARM shell that bridges `Microsoft.Storage/storageAccounts` to the live
-  [Blob](blob.md) and [Queue](queue.md) backends, returning the well-known development account key
+  [Blob](blob.md) and [Queue](queue.md) backends; `listKeys` returns two distinct keys, the well-known
+  development key (or the configured one) as `key1`, and `regenerateKey` replaces either
+  ([Account keys](blob.md#account-keys))
 - **Key vaults and managed HSMs**: ARM shells for `Microsoft.KeyVault/vaults` and `managedHSMs` whose
   `vaultUri` and `hsmUri` point at the live [Key Vault](key-vault.md) handler, kept in the `arm-keyvault` store
   under the global storage mode
-- **Sites**: an ARM shell for `Microsoft.Web/sites` and its `config/web` that provisions a
-  [Functions](functions.md) app from `linuxFxVersion`, kept in the `arm-web` store under the global storage mode
+- **Sites**: `Microsoft.Web/sites` and its `config/web`, kept in the `arm-web` store under the global storage mode.
+  A code stack in `linuxFxVersion` provisions a [Functions](functions.md) app; a container image
+  (`DOCKER|<image>`) runs on the site's hostname (see [App Service](app-service.md))
 - **Site config**: a site's other `config/{name}` documents (`appsettings`, `azurestorageaccounts`, `logs` and the
   rest the API defines), with their `POST .../list` actions, stored in the same `arm-web` store with no runtime behind
   them
@@ -81,7 +84,7 @@ PUT    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.KeyVault/vau
 ```
 
 `azurerm_storage_account` and `azurerm_key_vault` resolve to those two provider paths; the storage
-account returns the well-known development key and the vault's `vaultUri` points at the live
+account's `key1` is the well-known development key and the vault's `vaultUri` points at the live
 [Key Vault](key-vault.md) data plane. A storage account `PATCH` (`az storage account update`) merges
 what it names onto the account: `tags`, `sku`, `kind` and the properties `StorageAccounts_Update` lets
 a client change, such as `minimumTlsVersion`, `networkAcls` or `encryption`. The rest of the account is
@@ -131,6 +134,8 @@ floci-az:
   #   strict-names: true             # default: on from strict
   #   strict-tokens: true            # default: on from strict or entra.validate-tokens
   #   strict-search-keys: true       # default: on from strict
+  #   strict-storage-keys: true      # default: on from strict
+  #   strict-diagnostic-settings: true # default: on from strict
   cloud:
     default: AzureCloud
   services:
@@ -155,6 +160,8 @@ floci-az:
 | `parity-overrides.strict-resource-groups` | `FLOCI_AZ_PARITY_OVERRIDES_STRICT_RESOURCE_GROUPS` | on from `strict` | `true`: a request for a resource under a group that does not exist is `404 ResourceGroupNotFound`, and groups are kept in the directory store |
 | `parity-overrides.strict-tokens` | `FLOCI_AZ_PARITY_OVERRIDES_STRICT_TOKENS` | on from `strict` or `entra.validate-tokens` | An ARM request with a missing or invalid Bearer token is `401`; see [Token verification](#token-verification) |
 | `parity-overrides.strict-search-keys` | `FLOCI_AZ_PARITY_OVERRIDES_STRICT_SEARCH_KEYS` | on from `strict` | The Azure AI Search data plane serves declared services only, and an `api-key` must be one of the service's admin keys; see [Azure AI Search](search.md#authentication) |
+| `parity-overrides.strict-storage-keys` | `FLOCI_AZ_PARITY_OVERRIDES_STRICT_STORAGE_KEYS` | on from `strict` | Blob, Queue and Table refuse a Shared Key, Shared Key Lite or account SAS request none of the account's current keys signed, and a Shared Key request dated more than 15 minutes ago, and Queue and Table a SAS outside its start and expiry time, with `403 AuthenticationFailed`; see [Account keys](blob.md#account-keys) |
+| `parity-overrides.strict-diagnostic-settings` | `FLOCI_AZ_PARITY_OVERRIDES_STRICT_DIAGNOSTIC_SETTINGS` | on from `strict` | A diagnostic setting is refused as Azure refuses it: a category the scope does not offer, retention, or a data sink reused for the same category; see [Diagnostic settings](monitor.md#diagnostic-settings) |
 | `cloud.default` | `FLOCI_AZ_CLOUD_DEFAULT` | `AzureCloud` | The cloud of the default tenant and of a tenant that names none: `AzureCloud`, `AzureUSGovernment` or `AzureChinaCloud`. An unknown name fails startup. Today it changes which cloud tenants and request scopes resolve to and the default location of a new group; endpoints, token issuers, DNS suffixes and TLS names stay the public cloud's, and a startup warning says so |
 | `cloud.<name>.default-location` | `FLOCI_AZ_CLOUD_<NAME>_DEFAULT_LOCATION` | the cloud's first catalog location | The location a resource or group of that cloud gets when its request names none; see [Resource locations](#resource-locations) |
 | `tenants[n].*` | `FLOCI_AZ_TENANTS_<n>__ID`, `..._DISPLAY_NAME`, `..._DEFAULT_DOMAIN`, `..._CLOUD` | none | Extra tenants; see below |
@@ -227,7 +234,7 @@ or a configured one, and an unknown cloud or state fails startup with the proper
   configured one, or the one the subscription was first used with).
 - **Persistence**: configured entries are rewritten from configuration at every start, and an entry no
   longer configured is dropped. First-use entries survive a restart when `storage.services.directory.mode`
-  (or `storage.mode`) persists. `POST /_admin/reset` drops first-use entries. A first-use subscription whose tenant is no longer
+  (or `storage.mode`) persists. `POST /_floci/state/reset` drops first-use entries. A first-use subscription whose tenant is no longer
   in the directory after a restart (the default tenant id changed, or a configured tenant was removed) moves to
   the default tenant.
 
@@ -259,7 +266,7 @@ can also be set alone to opt in piecemeal:
 |---|---|
 | `compat` (default) | Nothing a client could rely on: unknown subscriptions are registered internally on first use but not listed, ids are echoed as sent, and resource groups answer as they always have (every PUT `201`, `DELETE` `200` without cascade) |
 | `azure` | Azure's answers for the requests Azure accepts. Every parity override on: `subscription-listing`, `resource-group-semantics`, `resource-group-delete`, `location-normalize`, `tenant-scoping` |
-| `strict` | `azure` plus Azure's refusals, every `strict-*` override: `strict-subscriptions`, `strict-resource-groups`, `strict-providers`, `strict-locations`, `strict-names`, `strict-tokens`, `strict-search-keys` |
+| `strict` | `azure` plus Azure's refusals, every `strict-*` override: `strict-subscriptions`, `strict-resource-groups`, `strict-providers`, `strict-locations`, `strict-names`, `strict-tokens`, `strict-search-keys`, `strict-storage-keys`, `strict-diagnostic-settings` |
 
 `auth.mode` plays no part in any of this. The startup banner prints `parity: <level>` followed by every
 override set to a value its level would not give it. At the default level the line also names the
@@ -354,7 +361,7 @@ The rest depends on the parity overrides:
 | Resource PUT under a missing group | the resource is created, no group appears | `resource-group-semantics`: the group is created once the resource is (only after a `2xx`), in the location the resource reports, else the cloud's default location. `strict-resource-groups`: refused with `404 ResourceGroupNotFound` before the resource's handler runs, as is a read, an action or a delete of a resource under a missing group |
 | `DELETE` | `200`; only the group is removed, a missing group is `200` too | `resource-group-delete`: see below |
 | Persistence | in memory, lost on restart | `resource-group-semantics` or `strict-resource-groups`: kept in the directory store, so they follow `storage.services.directory.mode` |
-| Generic listings (`.../resources`) | as before: Event Grid topics, Log Analytics workspaces, data collection endpoints and rules, and Communication and Email services are not listed | `resource-group-delete`: listed, so Terraform's `prevent_deletion_if_contains_resources` sees what a delete would remove |
+| Generic listings (`.../resources`) | as before: Event Grid topics and system topics, Log Analytics workspaces, data collection endpoints and rules, and Communication and Email services are not listed | `resource-group-delete`: listed, so Terraform's `prevent_deletion_if_contains_resources` sees what a delete would remove |
 
 Under `resource-group-delete` a `DELETE` of a group is the long-running operation the spec declares:
 
@@ -474,6 +481,7 @@ passes, as floci-az has always accepted them. The types that declare their rule 
 | `Microsoft.App/containerApps` | 2 to 32 lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit |
 | `Microsoft.Authorization/policyAssignments`, `policyDefinitions`, `policyExemptions`, `policySetDefinitions` | 1 to 64 characters, none of `<>%&:\?/`, not ending with a space; an assignment's 24-character bound at management-group scope is not checked |
 | `Microsoft.Cache/redis` | 1 to 63 letters, digits and hyphens, starting and ending with a letter or digit, no consecutive hyphens |
+| `Microsoft.CognitiveServices/accounts` | 2 to 64 letters, digits, underscores, periods and hyphens, starting with a letter or digit |
 | `Microsoft.Communication/communicationServices` | 1 to 63 letters, digits, underscores and hyphens |
 | `Microsoft.Communication/emailServices` | 1 to 63 letters, digits and hyphens |
 | `Microsoft.Communication/emailServices/domains` | 1 to 253 characters |
@@ -487,8 +495,13 @@ passes, as floci-az has always accepted them. The types that declare their rule 
 | `Microsoft.DBforPostgreSQL/flexibleServers` | 3 to 63 letters, digits and hyphens, starting and ending with a letter or digit, no consecutive hyphens |
 | `Microsoft.Devices/IotHubs` | 3 to 50 letters, digits and hyphens, not all digits, not starting or ending with a hyphen |
 | `Microsoft.Devices/IotHubs/eventHubEndpoints/ConsumerGroups` | 1 to 50 letters, digits, hyphens, periods and underscores, or `$Default`; checked with or without `strict-names` |
+| `Microsoft.DocumentDB/databaseAccounts` | 3 to 50 lowercase letters, digits and hyphens |
 | `Microsoft.EventGrid/eventSubscriptions` | 3 to 64 letters, digits and hyphens |
+| `Microsoft.EventGrid/systemTopics` | 3 to 128 letters, digits and hyphens |
+| `Microsoft.EventGrid/systemTopics/eventSubscriptions` | 3 to 64 letters, digits and hyphens |
 | `Microsoft.EventGrid/topics` | 3 to 50 letters, digits and hyphens |
+| `Microsoft.Insights/actionGroups` | 1 to 260 characters without `:<>+/&%\?`, a vertical bar or control characters, not ending with a space or a period |
+| `Microsoft.Insights/metricAlerts` | 1 to 260 characters without `*#&+:<>?@%{}\/`, a vertical bar or control characters, not ending with a space or a period |
 | `Microsoft.KeyVault/managedHSMs` | 3 to 24 letters, digits and hyphens, starting with a letter, ending with a letter or digit, no consecutive hyphens |
 | `Microsoft.KeyVault/vaults` | 3 to 24 letters, digits and hyphens, starting with a letter, ending with a letter or digit, no consecutive hyphens |
 | `Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials` | 3 to 120 letters, digits, hyphens and underscores, starting with a letter or digit |
@@ -498,6 +511,7 @@ passes, as floci-az has always accepted them. The types that declare their rule 
 | `Microsoft.Network/publicIPAddresses` | 1 to 80 letters, digits, underscores, periods and hyphens, starting with a letter or digit and ending with a letter, digit or underscore |
 | `Microsoft.Network/virtualNetworks/subnets` | 1 to 80 letters, digits, underscores, periods and hyphens, starting with a letter or digit and ending with a letter, digit or underscore |
 | `Microsoft.Network/virtualNetworks` | 2 to 64 letters, digits, underscores, periods and hyphens, starting with a letter or digit and ending with a letter, digit or underscore |
+| `Microsoft.EventHub/namespaces` | 6 to 50 letters, digits and hyphens, starting with a letter, ending with a letter or digit |
 | `Microsoft.OperationalInsights/workspaces` | 4 to 63 letters, digits and hyphens, starting and ending with a letter or digit |
 | `Microsoft.Search/searchServices` | 2 to 60 lowercase letters, digits and hyphens, starting with two letters or digits, not ending with a hyphen, no consecutive hyphens |
 | `Microsoft.ServiceBus/namespaces` | 6 to 50 letters, digits and hyphens, starting with a letter, ending with a letter or digit, not ending in `-sb` or `-mgmt` |
@@ -537,7 +551,8 @@ Concurrent creates of one name from several subscriptions leave exactly one owne
 | `Microsoft.Communication/communicationServices` | `409 Conflict` (see below) |
 | `Microsoft.Search/searchServices` | `409 Conflict` (see below) |
 | `Microsoft.Devices/IotHubs` | `409 Conflict` (see below) |
-| `Microsoft.ServiceBus/namespaces` | `409 Conflict` (see below) |
+| `Microsoft.DocumentDB/databaseAccounts` | `409 Conflict` (see below) |
+| `Microsoft.ServiceBus/namespaces`, `Microsoft.EventHub/namespaces` | `409 Conflict` (see below); the two share `servicebus.windows.net`, so a name either one holds is taken for both |
 
 `POST /subscriptions/{sub}/providers/Microsoft.Storage/checkNameAvailability`, the
 `Microsoft.KeyVault` equivalent and its `checkMhsmNameAvailability`, and the `Microsoft.Web` one for a site name
@@ -548,7 +563,7 @@ that creates a storage account with such a name is refused with `400 AccountName
 
 The codes come from Microsoft's troubleshooting pages and real error payloads, because the REST specs
 do not model create conflicts. No public source gives the code for Managed HSM, Communication Services,
-Azure AI Search, Azure IoT Hub or Service Bus, so those five answer with ARM's generic `Conflict`. The status for the PostgreSQL, MySQL and MariaDB
+Azure AI Search, Azure IoT Hub, Service Bus, Event Hubs or Cosmos DB, so those seven answer with ARM's generic `Conflict`. The status for the PostgreSQL, MySQL and MariaDB
 servers is not publicly documented either; `409` is the likeliest.
 
 ## Intentional deviations
@@ -573,5 +588,6 @@ servers is not publicly documented either; `409` is the likeliest.
 - **Resource-group deletion does not cascade by default**: deleting a group leaves resources created
   under it behind (they still appear in `GET .../resources`, so Terraform's
   `prevent_deletion_if_contains_resources` works). `resource-group-delete` turns the cascade on.
-- **Shared Key / ARM auth is accepted but not verified**: any bearer token or Shared Key is
-  honored, consistent with the rest of the emulator's permissive dev auth.
+- **Shared Key / ARM auth is accepted but not verified by default**: any bearer token or Shared Key is
+  honored, consistent with the rest of the emulator's permissive dev auth. `strict-tokens` and
+  `strict-storage-keys` turn the checks on.

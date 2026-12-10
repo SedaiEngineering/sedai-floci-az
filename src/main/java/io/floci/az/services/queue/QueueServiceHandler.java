@@ -1,25 +1,29 @@
 package io.floci.az.services.queue;
 
-import com.fasterxml.jackson.dataformat.xml.XmlMapper;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureErrorResponse;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
 import io.floci.az.core.SignedIdentifiers;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.XmlBuilder;
 import io.floci.az.core.XmlUtils;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.az.core.auth.AuthenticationFailed;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.dataformat.xml.XmlMapper;
 
 import javax.xml.stream.XMLStreamException;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
@@ -35,6 +39,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -63,7 +68,7 @@ public class QueueServiceHandler implements AzureServiceHandler, Resettable {
     private static final int MESSAGE_LOCK_COUNT = 64;
 
     private final StorageBackend<String, StoredObject> store;
-    private final XmlMapper xmlMapper = new XmlMapper();
+    private final XmlMapper xmlMapper = JacksonConfig.xmlMapperBuilder().build();
 
     private final EmulatorConfig config;
     // Set Queue Metadata and Set Queue ACL each rewrite one half of the queue record; serialise them
@@ -115,7 +120,10 @@ public class QueueServiceHandler implements AzureServiceHandler, Resettable {
         LOGGER.infof("QueueService handling: %s %s", method, path);
 
         Response response;
-        if (path.isEmpty() || path.equals("/")) {
+        // Behind the switch: without it, floci-az has always served a SAS outside its time window here.
+        if (config.strictStorageKeys() && request.authContext() != null && !request.authContext().isValid()) {
+            response = AuthenticationFailed.xml(request.authContext().failureDetail());
+        } else if (path.isEmpty() || path.equals("/")) {
             if ("GET".equalsIgnoreCase(method) && "list".equals(query.get("comp"))) {
                 response = listQueues(request);
             } else if ("service".equals(query.get("restype")) && "properties".equals(query.get("comp"))) {
@@ -177,8 +185,12 @@ public class QueueServiceHandler implements AzureServiceHandler, Resettable {
             }
         }
 
+        // An AuthenticationFailed carries the request id its message names.
+        String requestId = Objects.requireNonNullElseGet(
+                response.getHeaderString("x-ms-request-id"), () -> UUID.randomUUID().toString());
         return Response.fromResponse(response)
-                .header("x-ms-request-id", UUID.randomUUID().toString())
+                .header("x-ms-request-id", null)
+                .header("x-ms-request-id", requestId)
                 .header("x-ms-version", request.headers().getHeaderString("x-ms-version"))
                 .header("Date", RFC1123_DATE_TIME.format(Instant.now()))
                 .build();
@@ -344,7 +356,7 @@ public class QueueServiceHandler implements AzureServiceHandler, Resettable {
         try {
             identifiers = SignedIdentifiers.parse(
                     new String(request.bodyStream().readAllBytes(), StandardCharsets.UTF_8));
-        } catch (IOException | XMLStreamException e) {
+        } catch (IOException | XMLStreamException | JacksonException e) {
             LOGGER.debugv("Rejecting queue ACL body for {0}: {1}", queueName, e.getMessage());
             return SignedIdentifiers.invalidXmlDocument().toXmlResponse(Response.Status.BAD_REQUEST.getStatusCode());
         }
@@ -440,7 +452,7 @@ public class QueueServiceHandler implements AzureServiceHandler, Resettable {
                     .type(MediaType.APPLICATION_XML)
                     .entity(XmlUtils.toXml(new QueueModels.QueueMessageResponse(List.of(item))))
                     .build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -611,7 +623,7 @@ public class QueueServiceHandler implements AzureServiceHandler, Resettable {
         Optional<String> newText;
         try {
             newText = readMessageText(request);
-        } catch (IOException e) {
+        } catch (IOException | JacksonException e) {
             return Response.serverError().build();
         }
 

@@ -18,7 +18,6 @@ import io.floci.az.core.cloud.CloudCatalog;
 import io.floci.az.core.cloud.CloudDefaults;
 import io.floci.az.core.cloud.CloudProfile;
 import io.floci.az.core.cloud.CloudSuffix;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.servicebus.ServiceBusArmModels.ArmProperties;
 import io.floci.az.services.servicebus.ServiceBusArmModels.AuthorizationRule;
 import io.floci.az.services.servicebus.ServiceBusArmModels.Namespace;
@@ -28,6 +27,7 @@ import io.floci.az.services.servicebus.ServiceBusModels.SubscriptionEntity;
 import io.floci.az.services.servicebus.ServiceBusModels.TopicEntity;
 import io.floci.az.services.servicebus.ServiceBusNamespaceManager.MessageCounts;
 import io.floci.az.services.servicebus.ServiceBusNamespaceManager.NamespaceState;
+import io.floci.core.storage.StorageFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
@@ -1223,7 +1223,7 @@ public class ServiceBusArmService implements StoreIndexSource, GlobalNameSource,
                 && namespaces.get(owner).filter(stored -> name.equalsIgnoreCase(stored.id().name())).isPresent();
     }
 
-    /** Forgets every ARM resource: {@code POST /_admin/reset}. The entities go with the handler's own reset. */
+    /** Forgets every ARM resource: {@code POST /_floci/state/reset}. The entities go with the handler's own reset. */
     @Override
     public void clear() {
         for (ArmResourceStore<?> store : List.of(namespaces, namespaceRules, queueRules, topicRules, queueProperties,

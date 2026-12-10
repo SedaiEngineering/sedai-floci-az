@@ -1,14 +1,14 @@
 package io.floci.az.services.servicebus;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.az.config.EmulatorConfig;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -32,7 +32,7 @@ import static org.mockito.Mockito.when;
 
 class ServiceBusHandlerBrokerRestoreTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final ServiceBusEntityXml.DuplicateDetectionSettings NO_DUPLICATE_DETECTION =
             new ServiceBusEntityXml.DuplicateDetectionSettings(false, 0);
     private static final ServiceBusEntityXml.MessageLifetimeSettings DEFAULT_LIFETIME =
@@ -49,7 +49,7 @@ class ServiceBusHandlerBrokerRestoreTest {
         StorageBackend<String, StoredObject> store = mock(StorageBackend.class);
         StorageFactory storageFactory = mock(StorageFactory.class);
         namespaceManager = mock(ServiceBusNamespaceManager.class);
-        when(storageFactory.create("servicebus")).thenReturn(store);
+        when(storageFactory.<StoredObject>create("servicebus")).thenReturn(store);
         when(store.get(anyString())).thenAnswer(call ->
                 Optional.ofNullable(stored.get(call.<String>getArgument(0))));
         when(store.scan(any())).thenAnswer(call -> {
