@@ -23,7 +23,7 @@ class SubscriptionWideListTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     /** Creates {@code name-a} and {@code name-b}, one in each group, and checks both lists. */
@@ -83,6 +83,12 @@ class SubscriptionWideListTest {
     void iotHubsAreListedAcrossTheSubscription() {
         assertListedAcrossGroups("Microsoft.Devices/IotHubs", "2023-06-30",
             "{\"location\":\"eastus\",\"sku\":{\"name\":\"S1\"}}", "wide-iothub");
+    }
+
+    @Test
+    void cosmosAccountsAreListedAcrossTheSubscription() {
+        assertListedAcrossGroups("Microsoft.DocumentDB/databaseAccounts", "2024-05-15",
+            "{\"location\":\"eastus\",\"properties\":{\"databaseAccountOfferType\":\"Standard\"}}", "wide-cosmos");
     }
 
     @Test

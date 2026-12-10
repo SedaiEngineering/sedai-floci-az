@@ -1,6 +1,9 @@
 package io.floci.az.core.storage;
 
 import io.floci.az.config.EmulatorConfig;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
@@ -27,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @QuarkusTest
 @TestProfile(StorageLadderOverrideTest.EmailPersistentProfile.class)
 @DisplayName("StorageFactory — a per-service mode override overrides only that service")
-class StorageLadderOverrideTest {
+public class StorageLadderOverrideTest {
 
     /**
      * Email, search and IoT Hub are pinned to {@code persistent} while the global mode stays {@code memory}.
@@ -42,6 +45,7 @@ class StorageLadderOverrideTest {
                 "floci-az.storage.services.email.mode", "persistent",
                 "floci-az.storage.services.search.mode", "persistent",
                 "floci-az.storage.services.iothub.mode", "persistent",
+                "floci-az.storage.services.cosmos.mode", "persistent",
                 "floci-az.storage.persistent-path", Path.of("target", "storage-ladder-test").toString());
         }
     }
@@ -69,6 +73,13 @@ class StorageLadderOverrideTest {
     @DisplayName("iothub follows its own mode, not the global one")
     void iotHubOverrideTakesEffect() {
         assertEquals(PersistentStorage.class, storageFactory.create("iothub").getClass());
+    }
+
+    @Test
+    @DisplayName("the Cosmos DB management plane follows the cosmos mode, not the global one")
+    void cosmosOverrideCoversItsManagementPlane() {
+        assertEquals(PersistentStorage.class, storageFactory.create("cosmos").getClass());
+        assertEquals(PersistentStorage.class, storageFactory.create("cosmos-arm").getClass());
     }
 
     @Test

@@ -3,7 +3,8 @@ package io.floci.az.services;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.XmlParser;
 import io.floci.az.core.auth.UserDelegationKeyMaterial;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.az.services.blob.BlobServiceHandler;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.Response;
 import jakarta.inject.Inject;
@@ -20,14 +21,18 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static io.restassured.RestAssured.given;
+import static java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @QuarkusTest
 public class BlobServiceTest {
@@ -49,9 +54,12 @@ public class BlobServiceTest {
     @Inject
     StorageFactory storageFactory;
 
+    @Inject
+    BlobServiceHandler blobs;
+
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     @Test
@@ -949,7 +957,7 @@ public class BlobServiceTest {
             .body("EnumerationResults.Containers.Container.Properties.Etag", equalTo(etag))
             .body("EnumerationResults.Containers.Container.Properties.Last-Modified", equalTo(lastModified));
 
-        StoredObject stored = storageFactory.create("blob").get(key).orElseThrow();
+        StoredObject stored = storageFactory.<StoredObject>create("blob").get(key).orElseThrow();
         assertThat(stored.etag(), equalTo(etag));
         assertThat(stored.lastModified(), not(equalTo(Instant.EPOCH)));
         assertThat(stored.metadata(), hasEntry("DataLakeFilesystemProperties", "a2V5PXZhbHVl"));
@@ -966,7 +974,7 @@ public class BlobServiceTest {
             .extract().path("EnumerationResults.Containers.Container.Properties.Etag");
 
         assertThat(etag, matchesPattern("^\"0x[A-F0-9]{15,}\"$"));
-        assertThat(storageFactory.create("blob").get(key).orElseThrow().etag(), equalTo(etag));
+        assertThat(storageFactory.<StoredObject>create("blob").get(key).orElseThrow().etag(), equalTo(etag));
         given()
             .when().get("/{account}/{container}?restype=container", ACCOUNT, CONTAINER)
             .then()
@@ -1569,6 +1577,42 @@ public class BlobServiceTest {
     }
 
     @Test
+    void dataLakeOperationsAnswerOnTheEmulatorDfsHost() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String dfsHost = ACCOUNT + ".dfs.localhost.floci.io:4577";
+
+        given()
+            .header("Host", dfsHost)
+            .when().put("/{container}/dir/file.txt?resource=file", CONTAINER)
+            .then().statusCode(201);
+
+        given()
+            .header("Host", dfsHost)
+            .when().get("/{container}?resource=filesystem&recursive=true", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.name", hasItem("dir/file.txt"));
+
+        given()
+            .header("Host", dfsHost)
+            .when().head("/{container}/dir/file.txt", CONTAINER)
+            .then()
+            .statusCode(200)
+            .header("x-ms-resource-type", "file");
+    }
+
+    @Test
+    void blobHostIsNotTreatedAsDataLake() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+
+        given()
+            .header("Host", ACCOUNT + ".blob.localhost.floci.io")
+            .when().get("/{container}?resource=filesystem&recursive=true", CONTAINER)
+            .then()
+            .statusCode(501);
+    }
+
+    @Test
     void dataLakeNonRecursiveDeleteRejectsNonEmptyDirectory() {
         given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
         given()
@@ -2158,7 +2202,7 @@ public class BlobServiceTest {
             .then()
             .statusCode(200)
             .contentType(containsString("json"))
-            .body("paths.name", containsInAnyOrder("dir/file.txt", "dir/sub/leaf.txt", "root.txt"))
+            .body("paths.name", containsInAnyOrder("dir", "dir/file.txt", "dir/sub", "dir/sub/leaf.txt", "root.txt"))
             .body("paths.find { it.name == 'dir/file.txt' }.isDirectory", equalTo(false));
     }
 
@@ -2198,7 +2242,80 @@ public class BlobServiceTest {
             .when().get("/{container}?resource=filesystem&recursive=true&directory=dir", CONTAINER)
             .then()
             .statusCode(200)
-            .body("paths.name", containsInAnyOrder("dir/file.txt", "dir/sub/leaf.txt"));
+            .body("paths.name", containsInAnyOrder("dir/file.txt", "dir/sub", "dir/sub/leaf.txt"));
+    }
+
+    @Test
+    void creatingAPathOnAHierarchicalNamespaceAccountCreatesItsMissingParents() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String dfsHost = ACCOUNT + ".dfs.core.windows.net";
+        given().header("Host", dfsHost)
+            .when().put("/{container}/a/b/file.txt?resource=file", CONTAINER)
+            .then().statusCode(201);
+
+        for (String parent : new String[] {"a", "a/b"}) {
+            given().header("Host", dfsHost)
+                .when().head("/{container}/" + parent, CONTAINER)
+                .then()
+                .statusCode(200)
+                .header("x-ms-resource-type", "directory")
+                .header("ETag", not(containsString("implicit-")));
+        }
+
+        given().header("Host", dfsHost)
+            .when().get("/{container}?resource=filesystem&recursive=true", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.name", contains("a", "a/b", "a/b/file.txt"))
+            .body("paths.find { it.name == 'a/b' }.isDirectory", equalTo(true));
+
+        given().header("Host", dfsHost)
+            .when().delete("/{container}/a/b/file.txt", CONTAINER)
+            .then().statusCode(202);
+
+        given().header("Host", dfsHost)
+            .when().get("/{container}?resource=filesystem&recursive=true", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.name", contains("a", "a/b"));
+    }
+
+    @Test
+    void creatingAPathKeepsAnExistingParentDirectory() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String dfsHost = ACCOUNT + ".dfs.core.windows.net";
+        String etag = given().header("Host", dfsHost)
+            .header("x-ms-permissions", "0700")
+            .when().put("/{container}/dir?resource=directory", CONTAINER)
+            .then().statusCode(201)
+            .extract().header("ETag");
+
+        given().header("Host", dfsHost)
+            .when().put("/{container}/dir/file.txt?resource=file", CONTAINER)
+            .then().statusCode(201);
+
+        given().header("Host", dfsHost)
+            .when().head("/{container}/dir", CONTAINER)
+            .then()
+            .statusCode(200)
+            .header("ETag", etag)
+            .header("x-ms-permissions", "rwx------");
+    }
+
+    @Test
+    void creatingAPathOnAFlatNamespaceAccountCreatesNoParents() {
+        String account = "flataccount";
+        given().put("/{account}/{container}?restype=container", account, CONTAINER);
+        String dfsHost = account + ".dfs.core.windows.net";
+        given().header("Host", dfsHost)
+            .when().put("/{container}/a/b/file.txt?resource=file", CONTAINER)
+            .then().statusCode(201);
+
+        given().header("Host", dfsHost)
+            .when().get("/{container}?resource=filesystem&recursive=true", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.name", contains("a/b/file.txt"));
     }
 
     @Test
@@ -2308,6 +2425,110 @@ public class BlobServiceTest {
     }
 
     @Test
+    void dataLakeListPathsReportsCreationTimeAsWindowsFileTime() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String dfsHost = ACCOUNT + ".dfs.core.windows.net";
+        given().header("Host", dfsHost)
+            .when().put("/{container}/dir?resource=directory", CONTAINER)
+            .then().statusCode(201);
+        given().header("Host", dfsHost)
+            .when().put("/{container}/dir/file.txt?resource=file", CONTAINER)
+            .then().statusCode(201);
+
+        Response listing = given().header("Host", dfsHost)
+            .when().get("/{container}?resource=filesystem&recursive=true", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.find { it.name == 'dir' }.creationTime", matchesPattern("\\d+"))
+            .body("paths.find { it.name == 'dir/file.txt' }.creationTime", matchesPattern("\\d+"))
+            .extract().response();
+
+        for (String path : new String[] {"dir", "dir/file.txt"}) {
+            String fileTime = listing.path("paths.find { it.name == '" + path + "' }.creationTime");
+            Instant listed = fromWindowsFileTime(Long.parseLong(fileTime));
+            String blobCreationTime = given()
+                .when().head("/{account}/{container}/" + path, ACCOUNT, CONTAINER)
+                .then().statusCode(200)
+                .extract().header("x-ms-creation-time");
+            assertThat(path, listed.getEpochSecond(),
+                equalTo(OffsetDateTime.parse(blobCreationTime, RFC_1123_DATE_TIME).toEpochSecond()));
+        }
+    }
+
+    @Test
+    void dataLakeListPathsOmitsCreationTimeForImplicitDirectories() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        // A blob written through the Blob endpoint leaves its directory implicit
+        given().header("x-ms-blob-type", "BlockBlob")
+            .body("data")
+            .when().put("/{account}/{container}/implicit/file.txt", ACCOUNT, CONTAINER)
+            .then().statusCode(201);
+
+        given().header("Host", ACCOUNT + ".dfs.core.windows.net")
+            .when().get("/{container}?resource=filesystem&recursive=false", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.find { it.name == 'implicit' }.isDirectory", equalTo(true))
+            .body("paths.find { it.name == 'implicit' }", not(hasKey("creationTime")));
+    }
+
+    @Test
+    void nonRecursiveListingDescribesAStoredDirectoryByItsOwnObject() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String dfsHost = ACCOUNT + ".dfs.core.windows.net";
+        Map<String, String> etags = new HashMap<>();
+        // Ten directories, so that the scan reaches some file before its directory
+        for (int i = 0; i < 10; i++) {
+            String directory = "dir" + i;
+            etags.put(directory, given().header("Host", dfsHost)
+                .header("x-ms-permissions", "0700")
+                .when().put("/{container}/" + directory + "?resource=directory", CONTAINER)
+                .then().statusCode(201)
+                .extract().header("ETag"));
+            given().header("Host", dfsHost)
+                .when().put("/{container}/" + directory + "/file.txt?resource=file", CONTAINER)
+                .then().statusCode(201);
+        }
+
+        Response listing = given().header("Host", dfsHost)
+            .when().get("/{container}?resource=filesystem&recursive=false", CONTAINER)
+            .then().statusCode(200)
+            .extract().response();
+
+        etags.forEach((directory, etag) -> {
+            String entry = "paths.find { it.name == '" + directory + "' }";
+            assertThat(directory, listing.path(entry + ".etag"), equalTo(etag));
+            assertThat(directory, listing.path(entry + ".permissions"), equalTo("rwx------"));
+            assertThat(directory, listing.path(entry + ".creationTime"), matchesPattern("\\d+"));
+        });
+    }
+
+    @Test
+    void nonRecursiveListingDoesNotDescribeAnImplicitDirectoryByAChildDirectory() {
+        // A flat-namespace account, so that creating parent/child leaves parent implicit
+        String account = "flataccount";
+        given().put("/{account}/{container}?restype=container", account, CONTAINER);
+        given().header("Host", account + ".dfs.core.windows.net")
+            .header("x-ms-permissions", "0700")
+            .when().put("/{container}/parent/child?resource=directory", CONTAINER)
+            .then().statusCode(201);
+
+        given().header("Host", account + ".dfs.core.windows.net")
+            .when().get("/{container}?resource=filesystem&recursive=false", CONTAINER)
+            .then()
+            .statusCode(200)
+            .body("paths.name", contains("parent"))
+            .body("paths[0].isDirectory", equalTo(true))
+            .body("paths[0].etag", containsString("implicit-"))
+            .body("paths[0].permissions", equalTo("rwxr-x---"))
+            .body("paths[0]", not(hasKey("creationTime")));
+    }
+
+    private static Instant fromWindowsFileTime(long ticks) {
+        return Instant.ofEpochSecond(ticks / 10_000_000L - 11_644_473_600L, ticks % 10_000_000L * 100);
+    }
+
+    @Test
     void dataLakeEmptyFilesystemListingReturnsEmptyPaths() {
         given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
 
@@ -2328,7 +2549,17 @@ public class BlobServiceTest {
             .when().get("/{container}?resource=filesystem&recursive=true&maxResults=2", CONTAINER)
             .then()
             .statusCode(200)
-            .body("paths.name", contains("dir/file.txt", "dir/sub/leaf.txt"))
+            .body("paths.name", contains("dir", "dir/file.txt"))
+            .header("x-ms-continuation", not(isEmptyOrNullString()))
+            .extract().header("x-ms-continuation");
+
+        continuation = given()
+            .header("Host", ACCOUNT + ".dfs.core.windows.net")
+            .when().get("/{container}?resource=filesystem&recursive=true&maxResults=2&continuation={continuation}",
+                    CONTAINER, continuation)
+            .then()
+            .statusCode(200)
+            .body("paths.name", contains("dir/sub", "dir/sub/leaf.txt"))
             .header("x-ms-continuation", not(isEmptyOrNullString()))
             .extract().header("x-ms-continuation");
 
@@ -2817,6 +3048,42 @@ public class BlobServiceTest {
     }
 
     @Test
+    void dataLakePathStatusReportsTheCreationTimeOfStoredPaths() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String dfsHost = ACCOUNT + ".dfs.core.windows.net";
+        given().header("Host", dfsHost)
+            .when().put("/{container}/dir?resource=directory", CONTAINER)
+            .then().statusCode(201);
+        given().header("Host", dfsHost)
+            .when().put("/{container}/dir/file.txt?resource=file", CONTAINER)
+            .then().statusCode(201);
+        // A blob written through the Blob endpoint leaves its directory implicit
+        given().header("x-ms-blob-type", "BlockBlob")
+            .body("data")
+            .when().put("/{account}/{container}/implicit/file.txt", ACCOUNT, CONTAINER)
+            .then().statusCode(201);
+
+        for (String path : new String[] {"dir", "dir/file.txt"}) {
+            String blobCreationTime = given()
+                .when().head("/{account}/{container}/" + path, ACCOUNT, CONTAINER)
+                .then().statusCode(200)
+                .extract().header("x-ms-creation-time");
+            given().header("Host", dfsHost)
+                .when().head("/{container}/" + path, CONTAINER)
+                .then()
+                .statusCode(200)
+                .header("x-ms-creation-time", equalTo(blobCreationTime));
+        }
+
+        given().header("Host", dfsHost)
+            .when().head("/{container}/implicit", CONTAINER)
+            .then()
+            .statusCode(200)
+            .header("x-ms-resource-type", "directory")
+            .header("x-ms-creation-time", nullValue());
+    }
+
+    @Test
     void dataLakeListMissingFilesystemReturnsNotFound() {
         given()
             .header("Host", ACCOUNT + ".dfs.core.windows.net")
@@ -2844,7 +3111,7 @@ public class BlobServiceTest {
                     CONTAINER, sas("l", "c", CONTAINER, null))
             .then()
             .statusCode(200)
-            .body("paths.name", containsInAnyOrder("dir/file.txt", "dir/sub/leaf.txt", "root.txt"));
+            .body("paths.name", containsInAnyOrder("dir", "dir/file.txt", "dir/sub", "dir/sub/leaf.txt", "root.txt"));
     }
 
     @Test
@@ -2858,7 +3125,7 @@ public class BlobServiceTest {
                     CONTAINER, directorySas)
             .then()
             .statusCode(200)
-            .body("paths.name", containsInAnyOrder("dir/file.txt", "dir/sub/leaf.txt"));
+            .body("paths.name", containsInAnyOrder("dir/file.txt", "dir/sub", "dir/sub/leaf.txt"));
 
         given()
             .header("Host", ACCOUNT + ".dfs.core.windows.net")
@@ -3645,6 +3912,31 @@ public class BlobServiceTest {
             .header("Content-Type", startsWith("text/plain"))
             .header("Cache-Control", equalTo("public, max-age=60"))
             .header("Content-MD5", equalTo("XrY7u+Ae7tCTyyK7j1rNww=="));
+    }
+
+    @Test
+    void committedBlockBlobWithoutContentTypeIsOctetStream() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER);
+        String blockId = Base64.getEncoder()
+            .encodeToString("block-1".getBytes(StandardCharsets.UTF_8));
+
+        given()
+            .body("chunk")
+            .when().put("/{account}/{container}/{blob}?comp=block&blockid={id}",
+                    ACCOUNT, CONTAINER, BLOB, blockId)
+            .then().statusCode(201);
+
+        given()
+            .contentType("application/xml")
+            .body("<BlockList><Latest>" + blockId + "</Latest></BlockList>")
+            .when().put("/{account}/{container}/{blob}?comp=blocklist", ACCOUNT, CONTAINER, BLOB)
+            .then().statusCode(201);
+
+        given()
+            .when().head("/{account}/{container}/{blob}", ACCOUNT, CONTAINER, BLOB)
+            .then()
+            .statusCode(200)
+            .header("Content-Type", startsWith("application/octet-stream"));
     }
 
     // HEAD carries no body (RFC 9110 9.3.2), so an error response must not advertise a content type
@@ -5346,4 +5638,82 @@ public class BlobServiceTest {
         }
     }
 
+    // ── In-process listing (BlobServiceHandler.listBlobs, read by other services) ──
+
+    @Test
+    void theBlobsUnderAPrefixAreListedInProcessByNameWithoutTheirContent() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER).then().statusCode(201);
+        putBlob("docs/b.json", "{\"b\":1}", "application/json");
+        given().header("x-ms-blob-type", "BlockBlob").header("x-ms-blob-content-type", "text/plain")
+                .header("x-ms-blob-content-md5", "LBdDo5EwX782ffjk8Gn5+Q==").header("x-ms-meta-Origin", "test").body("alpha")
+                .when().put("/{account}/{container}/docs/a.txt", ACCOUNT, CONTAINER).then().statusCode(201);
+        putBlob("other/c.txt", "gamma", "text/plain");
+
+        List<BlobServiceHandler.ListedBlob> listed = blobs.listBlobs(ACCOUNT, CONTAINER, "docs/");
+
+        assertThat(listed.stream().map(BlobServiceHandler.ListedBlob::name).toList(),
+                contains("docs/a.txt", "docs/b.json"));
+        assertThat(listed.getFirst().size(), equalTo(5L));
+        assertThat(listed.getFirst().contentType(), equalTo("text/plain"));
+        assertThat(listed.getFirst().contentMd5(), equalTo("LBdDo5EwX782ffjk8Gn5+Q=="));
+        assertThat(listed.getFirst().directory(), equalTo(false));
+        assertThat(listed.getFirst().metadata(), equalTo(Map.of("origin", "test")));
+        assertThat(blobs.listBlobs(ACCOUNT, CONTAINER, null).stream().map(BlobServiceHandler.ListedBlob::name)
+                .toList(), contains("docs/a.txt", "docs/b.json", "other/c.txt"));
+        assertThat(blobs.listBlobs(ACCOUNT, "nosuchcontainer", ""), empty());
+    }
+
+    @Test
+    void aBlobReadInProcessIsACopyThatCannotChangeTheStoredBlob() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER).then().statusCode(201);
+        putBlob("doc.txt", "alpha", "text/plain");
+
+        byte[] read = blobs.readBlob(ACCOUNT, CONTAINER, "doc.txt").orElseThrow();
+        assertThat(new String(read, StandardCharsets.UTF_8), equalTo("alpha"));
+        read[0] = 'X';
+        assertThrows(UnsupportedOperationException.class,
+                () -> blobs.listBlobs(ACCOUNT, CONTAINER, "").getFirst().metadata().put("origin", "x"));
+
+        assertThat(new String(blobs.readBlob(ACCOUNT, CONTAINER, "doc.txt").orElseThrow(), StandardCharsets.UTF_8),
+                equalTo("alpha"));
+        given().when().get("/{account}/{container}/doc.txt", ACCOUNT, CONTAINER)
+                .then().statusCode(200).body(equalTo("alpha"));
+        assertThat(blobs.readBlob(ACCOUNT, CONTAINER, "missing.txt").isPresent(), equalTo(false));
+    }
+
+    @Test
+    void uncommittedBlocksAndSnapshotsAreNotListedInProcess() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER).then().statusCode(201);
+        putBlob("kept.txt", "kept", "text/plain");
+        given().body("staged").when()
+                .put("/{account}/{container}/staged.txt?comp=block&blockid=YmxvY2sx", ACCOUNT, CONTAINER)
+                .then().statusCode(201);
+        given().when().put("/{account}/{container}/kept.txt?comp=snapshot", ACCOUNT, CONTAINER)
+                .then().statusCode(201);
+
+        assertThat(blobs.listBlobs(ACCOUNT, CONTAINER, "").stream().map(BlobServiceHandler.ListedBlob::name)
+                .toList(), contains("kept.txt"));
+    }
+
+    @Test
+    void dataLakeDirectoriesAreListedInProcessAndToldApartFromFiles() {
+        given().put("/{account}/{container}?restype=container", ACCOUNT, CONTAINER).then().statusCode(201);
+        given().header("Host", ACCOUNT + ".dfs.core.windows.net").header("x-ms-version", "2023-11-03")
+                .when().put("/{container}/dir?resource=directory", CONTAINER).then().statusCode(201);
+        given().header("Host", ACCOUNT + ".dfs.core.windows.net").header("x-ms-version", "2023-11-03")
+                .when().put("/{container}/dir/file.txt?resource=file", CONTAINER).then().statusCode(201);
+
+        List<BlobServiceHandler.ListedBlob> listed = blobs.listBlobs(ACCOUNT, CONTAINER, "dir");
+
+        assertThat(listed.stream().filter(BlobServiceHandler.ListedBlob::directory)
+                .map(BlobServiceHandler.ListedBlob::name).toList(), contains("dir"));
+        assertThat(listed.stream().filter(blob -> !blob.directory())
+                .map(BlobServiceHandler.ListedBlob::name).toList(), contains("dir/file.txt"));
+    }
+
+    private static void putBlob(String name, String content, String contentType) {
+        given().header("x-ms-blob-type", "BlockBlob").header("x-ms-blob-content-type", contentType)
+                .header("x-ms-meta-Origin", "test").body(content)
+                .when().put("/{account}/{container}/" + name, ACCOUNT, CONTAINER).then().statusCode(201);
+    }
 }

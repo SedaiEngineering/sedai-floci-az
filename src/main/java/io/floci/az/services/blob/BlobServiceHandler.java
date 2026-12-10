@@ -11,16 +11,19 @@ import io.floci.az.core.StoredObject;
 import io.floci.az.core.SyntheticHttpHeaders;
 import io.floci.az.core.XmlBuilder;
 import io.floci.az.core.XmlUtils;
+import io.floci.az.core.auth.AuthenticationFailed;
 import io.floci.az.core.auth.StorageSasAuthorization;
 import io.floci.az.core.auth.StorageSasToken;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBatch;
+import io.floci.core.storage.StorageFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -36,6 +39,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,6 +48,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -158,10 +163,7 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
 
         Response response;
         if (request.authContext() != null && !request.authContext().isValid()) {
-            response = new AzureErrorResponse("AuthenticationFailed",
-                    "Server failed to authenticate the request. Make sure the value of Authorization header "
-                            + "is formed correctly including the signature.")
-                    .toXmlResponse(Response.Status.FORBIDDEN.getStatusCode());
+            response = AuthenticationFailed.xml(request.authContext().failureDetail());
         } else if (path.isEmpty() || path.equals("/")) {
             if ("GET".equalsIgnoreCase(method) && "list".equals(query.get("comp"))) {
                 response = listContainers(request);
@@ -389,8 +391,12 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
             response = normalizeDataLakeErrorResponse(response);
         }
 
+        // An AuthenticationFailed carries the request id its message names.
+        String requestId = Objects.requireNonNullElseGet(
+                response.getHeaderString("x-ms-request-id"), () -> UUID.randomUUID().toString());
         return Response.fromResponse(response)
-                .header("x-ms-request-id", UUID.randomUUID().toString())
+                .header("x-ms-request-id", null)
+                .header("x-ms-request-id", requestId)
                 .header("x-ms-version", request.headers().getHeaderString("x-ms-version"))
                 .header("Date", RFC1123_DATE_TIME.format(Instant.now()))
                 .build();
@@ -574,6 +580,51 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
         return Response.status(Response.Status.ACCEPTED).build();
     }
 
+    /**
+     * The blobs of a container whose names start with {@code prefix} (the whole container when it is null), by
+     * name, as List Blobs sees them, for services that read blobs in-process. A Data Lake account's directories are
+     * among them, marked {@link ListedBlob#directory()}. Uncommitted blocks and snapshots are not. The returned
+     * listing holds no content: read it one blob at a time with {@link #readBlob}.
+     */
+    public List<ListedBlob> listBlobs(String accountName, String containerName, String prefix) {
+        List<ListedBlob> blobs = new ArrayList<>();
+        for (StoredObject blob : scanBlobs(accountName, containerName, prefix == null ? "" : prefix)) {
+            blobs.add(new ListedBlob(blob.metadata().getOrDefault("Name", blob.key()),
+                    blob.data() == null ? 0 : blob.data().length,
+                    usableContentType(blob.metadata().get("Content-Type")), blob.metadata().get("Content-MD5"),
+                    Collections.unmodifiableMap(userMetadata(blob.metadata())), blob.lastModified(), blob.etag(),
+                    "directory".equals(blob.metadata().get(DATALAKE_RESOURCE_TYPE_KEY))));
+        }
+        blobs.sort(Comparator.comparing(ListedBlob::name));
+        return blobs;
+    }
+
+    /**
+     * A copy of one blob's current content, so a caller cannot change what is stored; empty when there is no such
+     * blob. A blob written or deleted after a listing named it reads as it is now.
+     */
+    public Optional<byte[]> readBlob(String accountName, String containerName, String blobName) {
+        return store.get(objKey(accountName, containerName, blobName))
+                .map(blob -> blob.data() == null ? new byte[0] : blob.data().clone());
+    }
+
+    /**
+     * A blob as {@link #listBlobs} names it: its properties, without content.
+     *
+     * @param contentType the content type List Blobs reports
+     * @param contentMd5  the Content-MD5 property, base64, or null when the blob has none
+     * @param metadata    the user metadata ({@code x-ms-meta-*} names, lowercased), unmodifiable
+     * @param directory   whether it is a Data Lake directory rather than a file
+     */
+    public record ListedBlob(String name, long size, String contentType, String contentMd5,
+                             Map<String, String> metadata, Instant lastModified, String etag, boolean directory) {}
+
+    /** The blobs whose names start with {@code prefix}, in store order: List Blobs sorts after grouping them. */
+    private List<StoredObject> scanBlobs(String accountName, String containerName, String prefix) {
+        String keyPrefix = objKey(accountName, containerName, prefix);
+        return store.scan(k -> k.startsWith(keyPrefix));
+    }
+
     /** Whether {@code containerName} exists in {@code accountName}, for the ARM container resource. */
     public boolean containerExists(String accountName, String containerName) {
         return store.get(nsKey(accountName, containerName)).isPresent();
@@ -672,7 +723,7 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
                 if (tierFailure != null) {
                     return tierFailure;
                 }
-                addBlobHttpProperties(request, metadata);
+                addBlobHttpProperties(request, metadata, true);
                 String dataLakeResourceType = request.queryParams().get("resource");
                 if ("file".equals(dataLakeResourceType) || "directory".equals(dataLakeResourceType)) {
                     metadata.put("DataLakeResourceType", dataLakeResourceType);
@@ -1094,8 +1145,9 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
     /**
      * The access check Azurite makes on a copy source that carries a SAS: the source is read as an anonymous request
      * with the source URL's query, in the source's account, and a failed check is answered
-     * {@code CannotVerifyCopySource} with the status that read got. A source without a SAS needs no check, since
-     * floci-az enforces only SAS tokens and lets every other read through.
+     * {@code CannotVerifyCopySource} with the status that read got. That read never passes the SAS verifier, so a
+     * SAS outside its start and expiry times is refused here, as that verifier refuses it on a direct read. A source
+     * without a SAS needs no check, since floci-az enforces only SAS tokens and lets every other read through.
      */
     private Response authorizeCopySource(AzureRequest request, CopySource source) {
         Map<String, String> query = source.singleQuery();
@@ -1103,16 +1155,21 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
         if (token.isEmpty()) {
             return null;
         }
+        if (!token.get().isValidAt(Instant.now())) {
+            return cannotVerifyCopySourceSas(Response.Status.FORBIDDEN.getStatusCode());
+        }
         String path = source.container() + "/" + source.blob();
         AzureRequest sourceRead = new AzureRequest("GET", source.account(), request.serviceType(), path,
                 new SyntheticHttpHeaders(Map.of()), InputStream.nullInputStream(), query, source.query(), null,
                 request.secure(), request.host(), request.remoteAddress(), path, null, request.authority());
         return sasAuthorization.authorizeRead(sourceRead, source.container(), source.blob(), token.get())
-                .map(denied -> new AzureErrorResponse("CannotVerifyCopySource",
-                        "Server failed to authenticate the request. Make sure the value of Authorization header is "
-                                + "formed correctly including the signature.")
-                        .toXmlResponse(denied.getStatus()))
+                .map(denied -> cannotVerifyCopySourceSas(denied.getStatus()))
                 .orElse(null);
+    }
+
+    private static Response cannotVerifyCopySourceSas(int status) {
+        return cannotVerifyCopySource(status, "Server failed to authenticate the request. Make sure the value of "
+                + "Authorization header is formed correctly including the signature.");
     }
 
     // ── ADLS Gen2 filesystem/path compatibility for Hadoop ABFS 3.3.4 ───────
@@ -1340,6 +1397,9 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
             if (customerProvidedKeySha256 != null) {
                 metadata.put(CUSTOMER_PROVIDED_KEY_SHA256, customerProvidedKeySha256);
             }
+            if (isHierarchicalNamespaceEnabled(request.accountName())) {
+                createMissingDataLakeParents(request.accountName(), filesystem, path);
+            }
             String etag = etags.next();
             Instant now = Instant.now();
             store.put(key, new StoredObject(path, new byte[0], metadata, now, etag));
@@ -1353,6 +1413,26 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
                     .header(HttpHeaders.CONTENT_LENGTH, 0)
                     .build();
         });
+    }
+
+    /**
+     * Stores each missing parent of {@code path} as a real directory, as a hierarchical namespace
+     * holds them. This is inferred, not checked against a real account: Hadoop ABFS's
+     * {@code create()} must create missing parents and sends only Create Path, so it relies on the
+     * service doing so. Existing parents are left as they are.
+     */
+    private void createMissingDataLakeParents(String account, String filesystem, String path) {
+        for (int slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) {
+            String parent = path.substring(0, slash);
+            String parentKey = objKey(account, filesystem, parent);
+            if (store.get(parentKey).isEmpty()) {
+                Instant now = Instant.now();
+                Map<String, String> metadata = defaultDataLakeMetadata(parent, true, null);
+                metadata.put(CREATION_TIME_KEY, now.toString());
+                metadata.put("BlobType", "BlockBlob");
+                store.put(parentKey, new StoredObject(parent, new byte[0], metadata, now, etags.next()));
+            }
+        }
     }
 
     private Response setDataLakePathProperties(AzureRequest request, String filesystem, String path) {
@@ -1998,7 +2078,7 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
             deletes.add(appendKey);
         }
 
-        store.applyBatch(puts, deletes);
+        store.apply(StorageBatch.of(puts, deletes));
 
         StoredObject destinationRoot = puts.get(plan.destinationKey());
         String etag = destinationRoot != null
@@ -2195,6 +2275,10 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
                         ? DATALAKE_DIRECTORY_PERMISSIONS
                         : DATALAKE_FILE_PERMISSIONS))
                 .header("x-ms-request-server-encrypted", "true");
+        if (!implicitDirectory) {
+            // An implicit directory has no stored object, so no creation time to report
+            builder.header("x-ms-creation-time", RFC1123_DATE_TIME.format(creationTime(source)));
+        }
         if (customerProvidedKeySha256 != null) {
             builder.header("x-ms-encryption-key-sha256", customerProvidedKeySha256);
         }
@@ -2900,7 +2984,7 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
             subRequests = BlobBatch.parse(request.headers().getHeaderString(HttpHeaders.CONTENT_TYPE),
                     request.bodyStream().readAllBytes(), request.accountName(), containerName,
                     pathAddressed(request));
-        } catch (IOException e) {
+        } catch (IOException | JacksonException e) {
             return new AzureErrorResponse("InvalidInput", "One of the request inputs is not valid.")
                     .toXmlResponse(Response.Status.BAD_REQUEST.getStatusCode());
         } catch (BlobBatch.BlobBatchException e) {
@@ -3451,12 +3535,11 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
         String marker = request.queryParams().getOrDefault("marker", "");
         String startFrom = request.queryParams().getOrDefault("startFrom", "");
         int maxResults = parseMaxResults(request.queryParams().get("maxresults"));
-        String keyPrefix = objKey(request.accountName(), containerName, prefix);
 
         List<BlobModels.BlobPrefix> blobPrefixes = new ArrayList<>();
         List<BlobModels.BlobItem> blobs = new ArrayList<>();
         Set<String> seenPrefixes = new HashSet<>();
-        store.scan(k -> k.startsWith(keyPrefix)).forEach(so -> {
+        scanBlobs(request.accountName(), containerName, prefix).forEach(so -> {
             String name = so.metadata().getOrDefault("Name", so.key());
             if (!delimiter.isEmpty()) {
                 String remaining = name.substring(prefix.length());
@@ -4025,7 +4108,7 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
                 if (tierFailure != null) {
                     return tierFailure;
                 }
-                addBlobHttpProperties(request, metadata);
+                addBlobHttpProperties(request, metadata, false);
                 metadata.put("Name", blobName);
                 metadata.put(CREATION_TIME_KEY, createdOn(existing).toString());
                 // Persist committed block list for future GetBlockList calls
@@ -4047,10 +4130,10 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
                 Set<String> stagedKeys = new HashSet<>(store.keys().stream()
                         .filter(k -> k.startsWith(stagePrefix))
                         .toList());
-                store.applyBatch(
+                store.apply(StorageBatch.of(
                         Map.of(objKey(request.accountName(), containerName, blobName),
                                 new StoredObject(blobName, assembled, metadata, Instant.now(), etag)),
-                        stagedKeys);
+                        stagedKeys));
 
                 return Response.status(Response.Status.CREATED)
                         .header("Last-Modified", RFC1123_DATE_TIME.format(Instant.now()))
@@ -4065,9 +4148,14 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
         }
     }
 
-    private static void addBlobHttpProperties(AzureRequest request, Map<String, String> metadata) {
+    /**
+     * @param bodyIsBlob whether the request body is the blob itself (Put Blob), so its Content-Type
+     *     is the blob's when x-ms-blob-content-type is absent. A Put Block List body is the block
+     *     list XML, so there only x-ms-blob-content-type counts.
+     */
+    private static void addBlobHttpProperties(AzureRequest request, Map<String, String> metadata, boolean bodyIsBlob) {
         String contentType = request.headers().getHeaderString("x-ms-blob-content-type");
-        if (contentType == null) {
+        if (contentType == null && bodyIsBlob) {
             contentType = request.headers().getHeaderString(HttpHeaders.CONTENT_TYPE);
         }
         metadata.put("Content-Type", usableContentType(contentType));
@@ -4343,6 +4431,12 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
         }
     }
 
+    /**
+     * Whether the request addresses the Data Lake (DFS) endpoint rather than the Blob one. Both share URL
+     * shapes, so only the host tells them apart: {@code {account}.dfs.{rest…}}, the same rule the routing
+     * filter uses to send the host here, covers both {@code .dfs.core.windows.net} and emulator hostnames
+     * such as {@code {account}.dfs.localhost.floci.io}.
+     */
     private static boolean isDataLakeRequest(AzureRequest request) {
         String host = request.host();
         if (host == null || host.isBlank()) {
@@ -4353,7 +4447,13 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
         if (portSeparator >= 0) {
             normalizedHost = normalizedHost.substring(0, portSeparator);
         }
-        return normalizedHost.endsWith(".dfs.core.windows.net");
+        int firstDot = normalizedHost.indexOf('.');
+        if (firstDot <= 0) {
+            return false;
+        }
+        int secondDot = normalizedHost.indexOf('.', firstDot + 1);
+        return secondDot > 0 && secondDot < normalizedHost.length() - 1
+                && normalizedHost.substring(firstDot + 1, secondDot).equals("dfs");
     }
 
     public void clear() {
@@ -4531,7 +4631,7 @@ public class BlobServiceHandler implements AzureServiceHandler, Resettable {
      * Creation time of a stored blob. Falls back to last-modified for blobs persisted
      * before {@code CreationTime} was recorded (reloaded from a persistent backend).
      */
-    private static Instant creationTime(StoredObject so) {
+    static Instant creationTime(StoredObject so) {
         String stored = so.metadata().get(CREATION_TIME_KEY);
         return stored == null ? so.lastModified() : Instant.parse(stored);
     }

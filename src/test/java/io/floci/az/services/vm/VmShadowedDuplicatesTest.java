@@ -1,16 +1,15 @@
 package io.floci.az.services.vm;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.az.config.EmulatorConfig;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.cloud.CloudDefaults;
-import io.floci.az.core.storage.InMemoryStorage;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.vm.VmModels.VirtualMachine;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageFactory;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.Map;
@@ -27,8 +26,7 @@ import static org.mockito.Mockito.when;
 @DisplayName("VM: duplicates the old casing bug left behind are dropped with their containers")
 class VmShadowedDuplicatesTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JavaTimeModule())
-        .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    private static final ObjectMapper MAPPER = JacksonConfig.isoDateMapper();
 
     private static VirtualMachine vm(String name, String vmId) {
         VirtualMachine vm = new VirtualMachine();
@@ -54,7 +52,7 @@ class VmShadowedDuplicatesTest {
         put(backend, "sub-dup/rg/VM1", vm("VM1", "11111111-1111-1111-1111-111111111111"), Instant.now().minusSeconds(60));
         put(backend, "sub-dup/rg/vm1", vm("vm1", "22222222-2222-2222-2222-222222222222"), Instant.now());
         StorageFactory factory = mock(StorageFactory.class);
-        when(factory.create("vm")).thenReturn(backend);
+        when(factory.<StoredObject>create("vm")).thenReturn(backend);
         VmContainerManager containers = mock(VmContainerManager.class);
         VmHandler handler = new VmHandler(mock(EmulatorConfig.class, RETURNS_DEEP_STUBS), containers, factory, CloudDefaults.catalogOnly());
 

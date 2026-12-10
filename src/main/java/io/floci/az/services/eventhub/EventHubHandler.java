@@ -1,21 +1,22 @@
 package io.floci.az.services.eventhub;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
+import io.floci.az.core.arm.ArmPaths;
 import io.floci.az.core.docker.HostLiterals;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -55,15 +56,26 @@ public class EventHubHandler implements AzureServiceHandler, Resettable {
     private final EventHubNamespaceManager namespaceManager;
     private final EventHubsKafkaManager kafkaManager;
     private final ObjectMapper objectMapper;
+    /** The {@code Microsoft.EventHub} management plane; null for a handler built without one, as in unit tests. */
+    private final EventHubArmService arm;
 
     @Inject
     public EventHubHandler(EmulatorConfig config,
                             EventHubNamespaceManager namespaceManager,
-                            EventHubsKafkaManager kafkaManager) {
+                            EventHubsKafkaManager kafkaManager,
+                            EventHubArmService arm) {
         this.config = config;
         this.namespaceManager = namespaceManager;
         this.kafkaManager = kafkaManager;
-        this.objectMapper = new ObjectMapper();
+        this.objectMapper = JacksonConfig.jsonMapper();
+        this.arm = arm;
+    }
+
+    /** A handler without the management plane, for tests of the namespace management API. */
+    EventHubHandler(EmulatorConfig config,
+                    EventHubNamespaceManager namespaceManager,
+                    EventHubsKafkaManager kafkaManager) {
+        this(config, namespaceManager, kafkaManager, null);
     }
 
     @Override
@@ -82,6 +94,7 @@ public class EventHubHandler implements AzureServiceHandler, Resettable {
     public ServiceRoutes routes() {
         return ServiceRoutes.builder()
                 .account("-eventhub", "eventhub")
+                .provider(EventHubArmSurface.NAMESPACE)
                 .build();
 
     }
@@ -89,6 +102,10 @@ public class EventHubHandler implements AzureServiceHandler, Resettable {
     @Override
     public Response handle(AzureRequest req) {
         String path = req.resourcePath();
+
+        if (arm != null && ArmPaths.hasProvider(path, EventHubArmSurface.NAMESPACE)) {
+            return arm.handle(req);
+        }
 
         if ("health".equals(path) || path.startsWith("health/")) {
             return handleHealth();
@@ -374,7 +391,7 @@ public class EventHubHandler implements AzureServiceHandler, Resettable {
 
     /**
      * Stops all Event Hubs sidecar containers (Artemis, Redpanda) and clears namespace state.
-     * Used by {@code POST /_admin/reset} for test isolation.
+     * Used by {@code POST /_floci/state/reset} for test isolation.
      */
     public void clear() {
         namespaceManager.shutdownAll();

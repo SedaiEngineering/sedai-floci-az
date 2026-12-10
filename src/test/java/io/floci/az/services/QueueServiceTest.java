@@ -31,7 +31,7 @@ public class QueueServiceTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     @Test
@@ -870,6 +870,23 @@ public class QueueServiceTest {
             .when().post("/{account}/{queue}/messages", ACCOUNT, QUEUE)
             .then().statusCode(201)
             .extract().response();
+    }
+
+    @Test
+    void aSasOutsideItsTimeWindowIsStillServedByDefault() {
+        String hourAgo = Instant.now().minusSeconds(3600).toString();
+        String inAnHour = Instant.now().plusSeconds(3600).toString();
+
+        given()
+            .queryParam("comp", "list").queryParam("sv", "2022-11-02").queryParam("sp", "r")
+            .queryParam("se", hourAgo).queryParam("sig", "c2lnbmF0dXJl")
+            .when().get("/{account}", ACCOUNT)
+            .then().statusCode(200);
+        given()
+            .queryParam("comp", "list").queryParam("sv", "2022-11-02").queryParam("sp", "r")
+            .queryParam("st", inAnHour).queryParam("se", inAnHour).queryParam("sig", "c2lnbmF0dXJl")
+            .when().get("/{account}", ACCOUNT)
+            .then().statusCode(200);
     }
 
     /**

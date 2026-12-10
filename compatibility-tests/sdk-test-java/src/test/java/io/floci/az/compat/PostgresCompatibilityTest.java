@@ -80,7 +80,7 @@ class PostgresCompatibilityTest {
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
-        send("POST", BASE + "/_admin/reset", null);
+        send("POST", BASE + "/_floci/state/reset", null);
 
         String serverBody = String.format(
             "{\"location\":\"eastus\","
@@ -186,22 +186,11 @@ class PostgresCompatibilityTest {
     void jdbcDdlAndDml() throws Exception {
         assumeTrue(appJdbcUrl != null, "server setup did not complete — skipping");
 
-        // The emulator registers the database in state but does NOT execute CREATE DATABASE
-        // inside the container — that is the application's responsibility (Flyway, Liquibase,
-        // migrations, etc.). We create it here to simulate what a migration tool would do.
-        // CREATE DATABASE cannot run while connected to the target db, so use the default one.
-        try (Connection admin = DriverManager.getConnection(defaultJdbcUrl)) {
-            admin.setAutoCommit(true);
-            boolean exists;
-            try (Statement st = admin.createStatement();
-                 ResultSet rs = st.executeQuery("SELECT 1 FROM pg_database WHERE datname = '" + DB + "'")) {
-                exists = rs.next();
-            }
-            if (!exists) {
-                try (Statement st = admin.createStatement()) {
-                    st.execute("CREATE DATABASE " + DB);
-                }
-            }
+        // The ARM PUT created the database inside the server, as Azure does: connect to it straight away.
+        try (Connection admin = DriverManager.getConnection(defaultJdbcUrl);
+             Statement st = admin.createStatement();
+             ResultSet rs = st.executeQuery("SELECT 1 FROM pg_database WHERE datname = '" + DB + "'")) {
+            assertTrue(rs.next(), "the ARM PUT should have created database " + DB);
         }
 
         try (Connection conn = DriverManager.getConnection(appJdbcUrl)) {
@@ -315,17 +304,24 @@ class PostgresCompatibilityTest {
         HttpResponse<String> getResp = send("GET",
             ARM_BASE + "/flexibleServers/" + SERVER + "/databases/" + DB + API, null);
         assertEquals(404, getResp.statusCode());
+
+        assertNotNull(defaultJdbcUrl, "server setup did not record a jdbcUrl");
+        try (Connection admin = DriverManager.getConnection(defaultJdbcUrl);
+             Statement st = admin.createStatement();
+             ResultSet rs = st.executeQuery("SELECT 1 FROM pg_database WHERE datname = '" + DB + "'")) {
+            assertFalse(rs.next(), "the ARM DELETE should have dropped database " + DB);
+        }
     }
 
     @Test
     @Order(80)
-    @DisplayName("_admin/reset wipes all PostgreSQL state and frees the server name")
+    @DisplayName("/_floci/state/reset wipes all PostgreSQL state and frees the server name")
     void adminResetClearsState() throws Exception {
         HttpResponse<String> before = send("GET", ARM_BASE + "/flexibleServers/" + SERVER + API, null);
         assertEquals(200, before.statusCode(), "Server should exist before reset: " + before.body());
 
-        HttpResponse<String> resetResp = send("POST", BASE + "/_admin/reset", null);
-        assertEquals(204, resetResp.statusCode(), "/_admin/reset should return 204: " + resetResp.body());
+        HttpResponse<String> resetResp = send("POST", BASE + "/_floci/state/reset", null);
+        assertEquals(200, resetResp.statusCode(), "/_floci/state/reset should return 200: " + resetResp.body());
 
         HttpResponse<String> afterServer = send("GET", ARM_BASE + "/flexibleServers/" + SERVER + API, null);
         assertEquals(404, afterServer.statusCode(), "Server should be gone after reset: " + afterServer.body());

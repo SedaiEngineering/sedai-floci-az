@@ -29,12 +29,14 @@ export LIFECYCLE_KEY_NAME="floci-test-lifecycle-key"
 export VNET_NAME="floci-test-vnet"
 export SUBNET_NAME="floci-test-subnet"
 export NIC_NAME="floci-test-nic"
+export DNS_ZONE_NAME="floci-test.example"
 export VM_NAME="floci-test-vm"
 export ACR_NAME="flocitestacr"
 export REDIS_NAME="floci-test-redis"
 export SEARCH_NAME="floci-test-search"
 export IOTHUB_NAME="floci-test-iothub"
 export SB_NAMESPACE_NAME="floci-test-azcli-sbns"
+export COSMOS_NAME="floci-test-azcli-cosmos"
 
 # Dev storage key (well-known Azurite key floci-az accepts) — used to build a
 # data-plane connection string, mirroring azfloci/azfloci.py.

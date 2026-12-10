@@ -25,7 +25,138 @@ class NetworkHandlerTest {
 
     @BeforeEach
     void reset() {
-        given().when().post("/_admin/reset").then().statusCode(204);
+        given().when().post("/_floci/state/reset").then().statusCode(200);
+    }
+
+    @Test
+    @DisplayName("A public IP with a domainNameLabel returns dnsSettings.fqdn in its location's cloudapp zone")
+    void publicIpDomainNameLabelGetsFqdn() {
+        String body = """
+                {
+                  "location": "East US",
+                  "sku": {"name": "Standard"},
+                  "properties": {
+                    "publicIPAllocationMethod": "Static",
+                    "dnsSettings": {"domainNameLabel": "mylabel123", "fqdn": "sent.by.client"}
+                  }
+                }
+                """;
+        given().contentType("application/json").body(body)
+                .when().put(BASE + "/publicIPAddresses/pip1" + API)
+                .then().statusCode(200)
+                .body("properties.dnsSettings.domainNameLabel", equalTo("mylabel123"))
+                .body("properties.dnsSettings.fqdn", equalTo("mylabel123.eastus.cloudapp.azure.com"));
+
+        given().when().get(BASE + "/publicIPAddresses/pip1" + API)
+                .then().statusCode(200)
+                .body("properties.dnsSettings.fqdn", equalTo("mylabel123.eastus.cloudapp.azure.com"));
+
+        // Dropping the label drops the name: no stale fqdn survives the update.
+        given().contentType("application/json")
+                .body("""
+                        {"location": "eastus", "properties": {"publicIPAllocationMethod": "Static",
+                          "dnsSettings": {"fqdn": "mylabel123.eastus.cloudapp.azure.com"}}}
+                        """)
+                .when().put(BASE + "/publicIPAddresses/pip1" + API)
+                .then().statusCode(200)
+                .body("properties.dnsSettings.fqdn", Matchers.nullValue());
+    }
+
+    @Test
+    @DisplayName("A public IP with a blank location gets no fqdn")
+    void publicIpWithBlankLocationHasNoFqdn() {
+        given().contentType("application/json")
+                .body("""
+                        {"location": "   ", "properties": {"publicIPAllocationMethod": "Static",
+                          "dnsSettings": {"domainNameLabel": "blankloc"}}}
+                        """)
+                .when().put(BASE + "/publicIPAddresses/pip-blank" + API)
+                .then().statusCode(200)
+                .body("properties.dnsSettings.domainNameLabel", equalTo("blankloc"))
+                .body("properties.dnsSettings.fqdn", Matchers.nullValue());
+    }
+
+    @Test
+    @DisplayName("A scoped domainNameLabel gets a hash, shared within its tenant, subscription or resource group")
+    void scopedDomainNameLabelGetsAHashPerScope() {
+        String tenant1 = scopedFqdn(RG, "t1", "TenantReuse");
+        String tenant2 = scopedFqdn("other-rg-net", "t2", "TenantReuse");
+        String sub1 = scopedFqdn(RG, "s1", "SubscriptionReuse");
+        String sub2 = scopedFqdn("other-rg-net", "s2", "SubscriptionReuse");
+        String rg1 = scopedFqdn(RG, "r1", "ResourceGroupReuse");
+        String rg2 = scopedFqdn(RG, "r2", "ResourceGroupReuse");
+        String rgOther = scopedFqdn("other-rg-net", "r3", "ResourceGroupReuse");
+
+        org.junit.jupiter.api.Assertions.assertTrue(
+                tenant1.matches("scoped\\.[a-z]{16}\\.eastus\\.sysgen\\.cloudapp\\.azure\\.com"), tenant1);
+        org.junit.jupiter.api.Assertions.assertEquals(tenant1, tenant2);
+        org.junit.jupiter.api.Assertions.assertEquals(sub1, sub2);
+        org.junit.jupiter.api.Assertions.assertEquals(rg1, rg2);
+        org.junit.jupiter.api.Assertions.assertNotEquals(rg1, rgOther);
+        org.junit.jupiter.api.Assertions.assertNotEquals(tenant1, sub1);
+        org.junit.jupiter.api.Assertions.assertNotEquals(sub1, rg1);
+
+        // Another subscription of the same tenant: the tenant's hash, a subscription hash of its own.
+        org.junit.jupiter.api.Assertions.assertEquals(tenant1, scopedFqdnIn("other-sub-net", RG, "t3", "TenantReuse"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(sub1,
+                scopedFqdnIn("other-sub-net", RG, "s3", "SubscriptionReuse"));
+    }
+
+    @Test
+    @DisplayName("A NoReuse label gets its own hash, kept across updates and new after the IP is recreated")
+    void noReuseDomainNameLabelHashIsPerPublicIp() {
+        String first = scopedFqdn(RG, "n1", "NoReuse");
+        String other = scopedFqdn(RG, "n2", "NoReuse");
+        org.junit.jupiter.api.Assertions.assertTrue(
+                first.matches("scoped\\.[a-z]{16}\\.eastus\\.sysgen\\.cloudapp\\.azure\\.com"), first);
+        org.junit.jupiter.api.Assertions.assertNotEquals(first, other);
+
+        org.junit.jupiter.api.Assertions.assertEquals(first, scopedFqdn(RG, "n1", "NoReuse"));
+
+        given().when().delete(BASE + "/publicIPAddresses/n1" + API).then().statusCode(Matchers.oneOf(200, 202, 204));
+        org.junit.jupiter.api.Assertions.assertNotEquals(first, scopedFqdn(RG, "n1", "NoReuse"));
+    }
+
+    @Test
+    @DisplayName("A domainNameLabelScope outside Azure's four gets no fqdn")
+    void unknownDomainNameLabelScopeHasNoFqdn() {
+        given().contentType("application/json")
+                .body(scopedBody("SomethingElse"))
+                .when().put(BASE + "/publicIPAddresses/pip-odd" + API)
+                .then().statusCode(200)
+                .body("properties.dnsSettings.domainNameLabelScope", equalTo("SomethingElse"))
+                .body("properties.dnsSettings.fqdn", Matchers.nullValue());
+    }
+
+    private static String scopedBody(String scope) {
+        return """
+                {"location": "eastus", "properties": {"publicIPAllocationMethod": "Static",
+                  "dnsSettings": {"domainNameLabel": "scoped", "domainNameLabelScope": "%s"}}}
+                """.formatted(scope);
+    }
+
+    private static String scopedFqdn(String rg, String name, String scope) {
+        return scopedFqdnIn(SUB, rg, name, scope);
+    }
+
+    private static String scopedFqdnIn(String sub, String rg, String name, String scope) {
+        String base = "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.Network";
+        return given().contentType("application/json").body(scopedBody(scope))
+                .when().put(base + "/publicIPAddresses/" + name + API)
+                .then().statusCode(200)
+                .extract().path("properties.dnsSettings.fqdn");
+    }
+
+    @Test
+    @DisplayName("A public IP without dnsSettings gets none")
+    void publicIpWithoutDnsSettingsHasNoFqdn() {
+        given().contentType("application/json")
+                .body("""
+                        {"location": "westus", "properties": {"publicIPAllocationMethod": "Static"}}
+                        """)
+                .when().put(BASE + "/publicIPAddresses/pip2" + API)
+                .then().statusCode(200)
+                .body("properties.dnsSettings", Matchers.nullValue());
     }
 
     @Test
@@ -134,7 +265,7 @@ class NetworkHandlerTest {
                 .when().put(BASE + "/dnsZones/example.com" + API)
                 .then().statusCode(201)
                 .body("name", equalTo("example.com"))
-                .body("type", equalTo("Microsoft.Network/dnsZones"))
+                .body("type", equalTo("Microsoft.Network/dnszones"))
                 .body("location", equalTo("global"))
                 .body("tags.project", equalTo("floci"))
                 .body("properties.zoneType", equalTo("Public"))
@@ -145,14 +276,14 @@ class NetworkHandlerTest {
         given().when().get(BASE + "/dnsZones/example.com/SOA/@" + API)
                 .then().statusCode(200)
                 .body("name", equalTo("@"))
-                .body("type", equalTo("Microsoft.Network/dnsZones/SOA"))
+                .body("type", equalTo("Microsoft.Network/dnszones/SOA"))
                 .body("properties.fqdn", equalTo("example.com."))
                 .body("properties.SOARecord.host", equalTo("ns1-01.azure-dns.com."));
 
         given().when().get(BASE + "/dnsZones/example.com/NS/@" + API)
                 .then().statusCode(200)
                 .body("name", equalTo("@"))
-                .body("type", equalTo("Microsoft.Network/dnsZones/NS"))
+                .body("type", equalTo("Microsoft.Network/dnszones/NS"))
                 .body("properties.fqdn", equalTo("example.com."))
                 .body("properties.NSRecords[0].nsdname", equalTo("ns1-01.azure-dns.com."));
 
@@ -172,7 +303,7 @@ class NetworkHandlerTest {
                 .when().put(BASE + "/dnsZones/example.com/A/www" + API)
                 .then().statusCode(201)
                 .body("name", equalTo("www"))
-                .body("type", equalTo("Microsoft.Network/dnsZones/A"))
+                .body("type", equalTo("Microsoft.Network/dnszones/A"))
                 .body("properties.fqdn", equalTo("www.example.com."))
                 .body("properties.TTL", equalTo(600))
                 .body("properties.ARecords[0].ipv4Address", equalTo("192.168.1.1"))
@@ -824,6 +955,74 @@ class NetworkHandlerTest {
 
         given().when().get(BASE + "/virtualNetworks/vnet2/subnets/default" + API)
                 .then().statusCode(404);
+    }
+
+    /**
+     * Azure answers with a lowercase {@code dnszones} segment in the type and id of public DNS zones and their record
+     * sets, whatever casing the request used, and with the record type in upper case. Clients rely on it: external-dns
+     * strips {@code Microsoft.Network/dnszones/} from a record set's type to get the record type.
+     */
+    @Test
+    void publicDnsZonesAndRecordSetsAnswerWithAzuresLowerCaseDnszonesType() {
+        String zone = BASE + "/dnsZones/types.example";
+        String zoneId = "/subscriptions/" + SUB + "/resourceGroups/" + RG
+                + "/providers/Microsoft.Network/dnszones/types.example";
+
+        given().contentType("application/json").body("{\"location\":\"global\"}")
+                .when().put(zone + API)
+                .then().statusCode(201)
+                .body("type", equalTo("Microsoft.Network/dnszones"))
+                .body("id", equalTo(zoneId));
+        given().when().get(zone + API)
+                .then().statusCode(200)
+                .body("type", equalTo("Microsoft.Network/dnszones"))
+                .body("id", equalTo(zoneId));
+        given().when().get(BASE + "/dnsZones" + API)
+                .then().statusCode(200)
+                .body("value.find { it.name == 'types.example' }.type", equalTo("Microsoft.Network/dnszones"))
+                .body("value.find { it.name == 'types.example' }.id", equalTo(zoneId));
+
+        // the returned id addresses the zone, as clients reuse it
+        given().when().get(zoneId + API)
+                .then().statusCode(200)
+                .body("type", equalTo("Microsoft.Network/dnszones"));
+
+        // a record type in lower case in the path still answers with the upper-case record type
+        String recordBody = "{\"properties\":{\"TTL\":300,\"ARecords\":[{\"ipv4Address\":\"192.0.2.10\"}]}}";
+        given().contentType("application/json").body(recordBody)
+                .when().put(zone + "/a/www" + API)
+                .then().statusCode(201)
+                .body("type", equalTo("Microsoft.Network/dnszones/A"))
+                .body("id", equalTo(zoneId + "/A/www"));
+        given().contentType("application/json").body(recordBody)
+                .when().put(zone + "/A/www" + API)
+                .then().statusCode(200)
+                .body("type", equalTo("Microsoft.Network/dnszones/A"))
+                .body("id", equalTo(zoneId + "/A/www"));
+        given().when().get(zoneId + "/A/www" + API)
+                .then().statusCode(200)
+                .body("type", equalTo("Microsoft.Network/dnszones/A"));
+        given().contentType("application/json")
+                .body("{\"properties\":{\"TTL\":300,\"TXTRecords\":[{\"value\":[\"owner=test\"]}]}}")
+                .when().put(zone + "/TXT/www" + API)
+                .then().statusCode(201)
+                .body("type", equalTo("Microsoft.Network/dnszones/TXT"));
+
+        for (String list : new String[] {"/all", "/recordsets"}) {
+            given().when().get(zone + list + API)
+                    .then().statusCode(200)
+                    .body("value.type", containsInAnyOrder("Microsoft.Network/dnszones/SOA",
+                            "Microsoft.Network/dnszones/NS", "Microsoft.Network/dnszones/A",
+                            "Microsoft.Network/dnszones/TXT"))
+                    .body("value.find { it.type == 'Microsoft.Network/dnszones/SOA' }.id",
+                            equalTo(zoneId + "/SOA/@"));
+        }
+        given().when().get(zone + "/A" + API)
+                .then().statusCode(200)
+                .body("value.type", contains("Microsoft.Network/dnszones/A"));
+        given().when().get("/subscriptions/" + SUB + "/resourceGroups/" + RG + "/resources" + API)
+                .then().statusCode(200)
+                .body("value.find { it.name == 'types.example' }.type", equalTo("Microsoft.Network/dnszones"));
     }
 
     @Test

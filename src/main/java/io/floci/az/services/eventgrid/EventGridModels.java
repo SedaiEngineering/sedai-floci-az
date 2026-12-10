@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Domain objects for Azure Event Grid Custom Topics and webhook event subscriptions.
+ * Domain objects for Azure Event Grid Custom Topics, system topics and webhook event subscriptions.
  *
  * <p>These records are the persisted source of truth; the ARM resource JSON returned to clients
  * is projected from them in {@link EventGridService}. The nested records are registered for
@@ -15,6 +15,8 @@ import java.util.Map;
  */
 @RegisterForReflection(targets = {
         EventGridModels.Topic.class,
+        EventGridModels.SystemTopic.class,
+        EventGridModels.SystemTopicSubscription.class,
         EventGridModels.EventSubscription.class,
         EventGridModels.Filter.class,
         EventGridModels.RetryPolicy.class,
@@ -69,6 +71,61 @@ public final class EventGridModels {
         public Topic withKeys(String newKey1, String newKey2) {
             return new Topic(subscriptionId, resourceGroup, name, location, inputSchema, newKey1, newKey2, tags,
                     identity, publicNetworkAccess, disableLocalAuth, inboundIpRules, inputSchemaMapping);
+        }
+    }
+
+    /**
+     * A system topic: the topic Azure keeps for one Azure resource's own events.
+     *
+     * @param source           the ARM id of the resource whose events it carries; set on create, never changed
+     * @param topicType        the kind of that resource's events, such as {@code Microsoft.Storage.StorageAccounts};
+     *                         set on create, never changed
+     * @param metricResourceId generated on create and kept
+     * @param tags             the tags the last write sent, or null for none
+     * @param identity         the managed identity, as {@code ArmIdentities} resolved it, or null for none
+     */
+    public record SystemTopic(
+            String subscriptionId,
+            String resourceGroup,
+            String name,
+            String location,
+            String source,
+            String topicType,
+            String metricResourceId,
+            Map<String, Object> tags,
+            Map<String, Object> identity) {
+
+        public String resourceId() {
+            return "/subscriptions/" + subscriptionId + "/resourceGroups/" + resourceGroup
+                    + "/providers/Microsoft.EventGrid/systemTopics/" + name;
+        }
+
+        /** The same system topic with these tags and identity. */
+        public SystemTopic with(Map<String, Object> newTags, Map<String, Object> newIdentity) {
+            return new SystemTopic(subscriptionId, resourceGroup, name, location, source, topicType,
+                    metricResourceId, newTags, newIdentity);
+        }
+    }
+
+    /**
+     * An event subscription on a system topic. Its {@code properties} are kept as the last PUT sent them, since
+     * nothing is delivered through one: no events reach a system topic in floci-az.
+     *
+     * @param systemTopicId the ARM id of the system topic it is on, which Azure answers as its {@code topic}
+     * @param properties    the {@code properties} of the last PUT, as sent
+     */
+    public record SystemTopicSubscription(
+            String systemTopicId,
+            String name,
+            Map<String, Object> properties) {
+
+        public String resourceId() {
+            return systemTopicId + "/eventSubscriptions/" + name;
+        }
+
+        /** The same subscription with the properties a later PUT sent. */
+        public SystemTopicSubscription withProperties(Map<String, Object> newProperties) {
+            return new SystemTopicSubscription(systemTopicId, name, newProperties);
         }
     }
 

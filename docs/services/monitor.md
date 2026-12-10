@@ -31,11 +31,37 @@ the **Log Analytics query API** (read them back with a subset of KQL), all in-pr
   endpoint. `.../currentbillingfeatures` (2015-05-01) answers the Basic plan with a 100 GB daily cap until a PUT
   replaces its writable fields; `ResetTime` and `MaxHistoryCap` are read-only. Deleting a component deletes its
   billing features
+- **Metric alert rules**: `Microsoft.Insights/metricAlerts` (2018-03-01) CreateOrUpdate, Get, Update (PATCH), Delete,
+  and List in a resource group or across the subscription, which `azurerm_monitor_metric_alert` uses. A rule is an
+  ARM document: no metric is evaluated and no action fires. Its `location` is always `global`. A PUT keeps the
+  `tags` and properties it sends, `criteria` included as sent, defaults `autoMitigate` to true, and sets the
+  read-only `lastUpdatedTime` and `isMigrated: false`. A PATCH replaces the properties it sends, keeps the ones it
+  leaves out, and replaces the tags when it sends them (`{}` clears them). A PUT must send `severity`, `enabled`,
+  `scopes`, `evaluationFrequency`, `windowSize` and `criteria`; a PATCH is checked on the merged rule, so it can send a
+  single property. Either answers `400 BadRequest`, and changes nothing, when the rule would lack one of those, when
+  `severity` is not a whole number from 0 to 4, `enabled` is not a boolean, either interval is not an ISO 8601
+  duration, `scopes` holds no resource id or something other than one, `criteria` has no `odata.type`, or
+  `properties` or `tags` is not an object. With `parity-overrides.strict-names`, a name outside Azure's rule (1 to
+  260 characters without ``*#&+:<>?@%{}\/|`` or control characters, not ending with a space or a period) answers
+  `400 InvalidResourceName`. Action group ids are stored as sent, whether or not the action group exists
+- **Action groups**: `Microsoft.Insights/actionGroups` (2023-01-01) CreateOrUpdate, Get, Update (PATCH), Delete,
+  and List in a resource group or across the subscription, which `azurerm_monitor_action_group` uses. A group is an
+  ARM document: no receiver is ever notified. A PUT answers 201 when it creates the group and 200 when it replaces
+  one, and keeps the `location` it sends (`global`, or a region for a regional action group), its `tags`, and its
+  receivers as sent. Every response carries all eleven receiver lists, empty when none was sent, and email and SMS
+  receivers carry the read-only `status: Enabled`. A PATCH changes only `properties.enabled` and, when it sends them,
+  the tags. A PUT without a `location` answers `400 LocationRequired`; one without a `groupShortName` of 1 to 12
+  characters or a boolean `enabled`, with a receiver list that is not an array of objects, with a receiver missing a
+  member its definition requires, or with `properties` or `tags` that is not an object answers `400 BadRequest` and
+  changes nothing. With `parity-overrides.strict-names`, a name outside Azure's rule (1 to 260 characters without
+  ``:<>+/&%\?|`` or control characters, not ending with a space or a period) answers `400 InvalidResourceName`. Test
+  notifications (`createNotifications`, `notificationStatus`) and `subscribe` answer 404
 - **Diagnostic settings**: `{resourceUri}/providers/Microsoft.Insights/diagnosticSettings/{name}` on any
-  resource: CreateOrUpdate, Get, Delete, and List for the resource they extend
+  resource, and on a subscription for the Activity Log: CreateOrUpdate, Get, Delete, and List for the resource or
+  subscription they extend; see [Diagnostic settings](#diagnostic-settings)
 - **Resource ids** compare case-insensitively, as in ARM: a PUT through another casing of the same id
   updates the one resource, and the id keeps the casing it was created with. Workspaces, data
-  collection endpoints and rules, components and diagnostic settings persist under the `monitor` storage mode
+  collection endpoints and rules, components, metric alert rules, action groups and diagnostic settings persist under the `monitor` storage mode
 - **Logs Ingestion API**: `POST /dataCollectionRules/{immutableId}/streams/{stream}` accepts a JSON
   array of log records (plain or `Content-Encoding: gzip`, which the ingestion SDKs always send), resolves the DCR's Log Analytics destination, and stores each record against
   the destination workspace (`TimeGenerated` is honoured or defaulted to now)
@@ -78,6 +104,20 @@ PATCH  /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/com
 DELETE /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/components/{name}
 GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/components/{name}/currentbillingfeatures
 PUT    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/components/{name}/currentbillingfeatures
+
+PUT    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/metricAlerts/{name}
+GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/metricAlerts
+GET    /subscriptions/{sub}/providers/Microsoft.Insights/metricAlerts
+GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/metricAlerts/{name}
+PATCH  /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/metricAlerts/{name}
+DELETE /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/metricAlerts/{name}
+
+PUT    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/actionGroups/{name}
+GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/actionGroups
+GET    /subscriptions/{sub}/providers/Microsoft.Insights/actionGroups
+GET    /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/actionGroups/{name}
+PATCH  /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/actionGroups/{name}
+DELETE /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Insights/actionGroups/{name}
 
 POST   /dataCollectionRules/{immutableId}/streams/{stream}   # data-plane ingestion
 POST   /v1/workspaces/{workspaceId}/query                    # data-plane query
@@ -188,10 +228,50 @@ curl -s "http://localhost:4577/subscriptions/00000000-0000-0000-0000-00000000000
 - **`$select`** narrows each entry to the named properties.
 - **Paging**: `activity-log.page-size` entries per page (default 1000), the rest behind `nextLink`
   with an opaque `$skiptoken`. Entries are newest first.
-- **`Policy` entries**: services that evaluate policy can record
-  `Microsoft.Authorization/policies/{effect}/action` entries through `ActivityLog.recordPolicyEffect`,
-  with the `properties.policies` JSON the Policy category carries.
+- **`Policy` entries**: every policy effect that fires on a request (deny, denyAction, audit, append) is
+  recorded as a `Microsoft.Authorization/policies/{effect}/action` entry in the `Policy` category, with
+  the `properties.policies` JSON that category carries and the request's correlation id. See
+  [Inspecting what fired](policy.md#inspecting-what-fired).
 - Any `api-version` is accepted, the stable `2015-04-01` and the `2017-03-01-preview` alike.
+
+## Diagnostic settings
+
+A setting is kept as it was sent and answered in the shape Azure answers it. Nothing is made up: a setting sent
+with a destination and no `logs` or `metrics` is accepted, as Azure accepts it, and has no categories.
+
+- **On a resource**: every property is written. The destinations (`storageAccountId`, `serviceBusRuleId`,
+  `workspaceId`, `eventHubAuthorizationRuleId`, `eventHubName`) and `logAnalyticsDestinationType` are `null` when
+  unset, `logs` and `metrics` are `[]` when not sent, each log entry carries `category`, `categoryGroup`, `enabled`
+  and `retentionPolicy` (`{"enabled": false, "days": 0}` when not sent), each metric entry `category`, `enabled`
+  and `retentionPolicy`, and `location`, `kind`, `tags` and `identity` are `null`.
+- **On a subscription** (`/subscriptions/{id}/providers/Microsoft.Insights/diagnosticSettings/{name}`, the Activity
+  Log's export): the id is `/subscriptions/{id}/providers/microsoft.insights/diagnosticSettings/{name}`, `location`
+  is `global`, and only the properties that were sent are written. A read lists every Activity Log category: the
+  sent entries first, in the order sent, then those not sent, as `"enabled": false`, in the order
+  `/providers/Microsoft.Insights/eventcategories` lists them (`Administrative`, `Security`, `ServiceHealth`,
+  `Alert`, `Recommendation`, `Policy`, `Autoscale`, `ResourceHealth`). `metrics` are not part of a subscription setting: sent
+  ones are accepted and not kept, so they are neither answered nor counted as a use of a data sink.
+- **A missing setting** answers `404` with `{"code": "ResourceNotFound", "message": "The diagnostic setting
+  '{name}' doesn't exist."}`. This text is taken from Azure CLI output of 2021; no later capture was found.
+- **Categories**: `diagnosticSettingsCategories` on a subscription answers `400 ResourceTypeNotSupported`
+  (`The resource type '/' does not support diagnostic settings.`), as Azure does. The categories of each resource
+  type are not modelled: on a resource the list answers `200` with no category, `{"value": []}`, rather than
+  made-up ones, and a named category answers `404`.
+
+With `floci-az.parity-overrides.strict-diagnostic-settings` (on from `parity: strict`), a setting is refused as Azure
+refuses it, with the flat `{"code": ..., "message": ...}` body:
+
+| Refused | Answer |
+|---|---|
+| A subscription log `category` that is not one of the eight Activity Log categories (a category group name sent as `category` included) | `400 BadRequest`, `Category '{category}' is not supported.` |
+| A log or metric entry with `retentionPolicy.enabled: true` | `400 BadRequest`, `Diagnostic settings does not support retention for new diagnostic settings.` |
+| A data sink (`storageAccountId`, `workspaceId`, `eventHubAuthorizationRuleId`, `serviceBusRuleId`, `marketplacePartnerId`) that another setting of the same resource or subscription already uses for an enabled category this one enables | `409 Conflict`, `Data sink '{sink}' is already used in diagnostic setting '{other}' for category '{category}'. Data sinks can't be reused in different settings on the same category for the same resource.` |
+
+Not refused, in any mode, because no Azure answer could be found for them: a setting with no destination, a sixth
+setting on one resource (Azure allows five), a destination that does not exist, a log entry with both `category`
+and `categoryGroup` or a setting mixing category groups with categories, `metrics` on a subscription setting (not
+kept, see above), and the read of a setting saved without categories (Azure may answer it `404`). A resource's
+category or category group is not checked against its type.
 
 ## Supported KQL subset
 
@@ -225,7 +305,7 @@ floci-az:
 
 | Env var | Default | Description |
 |---|---|---|
-| `FLOCI_AZ_SERVICES_MONITOR_ENABLED` | `true` | Enable/disable the service |
+| `FLOCI_AZ_SERVICES_MONITOR_ENABLED` | `true` | Enable/disable the service. Disabled, its ARM types, diagnostic settings on any resource included, answer `404 ResourceNotFound` in ARM's error envelope |
 | `FLOCI_AZ_SERVICES_MONITOR_ACTIVITY_LOG_ENABLED` | `true` | Records `Administrative` Activity Log entries for every ARM write, delete and action and serves the list operation |
 | `FLOCI_AZ_SERVICES_MONITOR_ACTIVITY_LOG_CAPACITY` | `10000` | Activity Log entries kept in memory; the oldest are dropped beyond it |
 | `FLOCI_AZ_SERVICES_MONITOR_ACTIVITY_LOG_PAGE_SIZE` | `1000` | Entries per page of the Activity Log list operation |
@@ -251,7 +331,8 @@ restarts in `persistent`/`hybrid`/`wal` modes.
   categories, no tenant-level log (`/providers/Microsoft.Insights/eventtypes/management/values` without a
   subscription), and `authorization.role` is not reported.
 - **Metrics are out of scope.** Only the logs surface (ingestion + Log Analytics query) is emulated;
-  `Microsoft.Insights/metrics`, alerts, action groups, and autoscale are not.
+  `Microsoft.Insights/metrics` and autoscale are not. Metric alert rules are stored but never evaluated, so they
+  never fire, and their `/status` children answer 404. Action groups are stored but never notify a receiver.
 - **Auth is permissive.** Bearer tokens are accepted but not validated (dev mode), matching the rest
   of the emulator.
 - **Transformations are ignored.** A DCR's `dataFlows`/`transformKql` are stored but not applied;

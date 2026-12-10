@@ -79,6 +79,7 @@ nav:
     - Queue Storage: services/queue.md
     - Table Storage: services/table.md
     - Azure Functions: services/functions.md
+    - Azure App Service: services/app-service.md
     - App Configuration: services/app-config.md
     - Azure SignalR Service: services/signalr.md
     - Key Vault: services/key-vault.md
@@ -104,6 +105,7 @@ nav:
     - Communication Services Email: services/email.md
     - Azure AI Search: services/search.md
     - Azure IoT Hub: services/iothub.md
+    - Azure AI services / Azure OpenAI: services/cognitiveservices.md
     - Managed Identity: services/managed-identity.md
     - Azure Policy: services/policy.md
     - Azure RBAC: services/authorization.md

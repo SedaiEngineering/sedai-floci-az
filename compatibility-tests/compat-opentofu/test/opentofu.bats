@@ -245,12 +245,49 @@ setup() {
     assert_output --partial "PowerState/running"
 }
 
+@test "OpenTofu: VM extension created under the VM with its settings and tags, protected settings not returned" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.Compute/virtualMachines/${VM_NAME}/extensions/floci-test-vm-script?api-version=2024-03-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.type')" "Microsoft.Compute/virtualMachines/extensions"
+    assert_equal "$(echo "$output" | jq -r '.properties.provisioningState')" "Succeeded"
+    assert_equal "$(echo "$output" | jq -r '.properties.publisher + "/" + .properties.type + "/" + .properties.typeHandlerVersion')" "Microsoft.Azure.Extensions/CustomScript/2.1"
+    assert_equal "$(echo "$output" | jq -r '.properties.settings.timestamp')" "20261208"
+    assert_equal "$(echo "$output" | jq -r '.properties | has("protectedSettings")')" "false"
+    assert_equal "$(echo "$output" | jq -r '.tags.purpose')" "compat"
+}
+
+# The targeted plan also refreshes the VM, which drifts on its own (additional_capabilities), so this reads the
+# extension's planned action rather than looking for "No changes".
+@test "OpenTofu: a plan after apply leaves the VM extension unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -out=vm-extension.tfplan -target=azurerm_virtual_machine_extension.vm_script
+    assert_success
+    tofu show -json vm-extension.tfplan > vm-extension-plan.json
+    run jq -c '[.resource_changes[] | select(.address == "azurerm_virtual_machine_extension.vm_script") | .change.actions]' vm-extension-plan.json
+    rm -f vm-extension.tfplan vm-extension-plan.json
+    assert_success
+    assert_output '[["no-op"]]'
+}
+
 @test "OpenTofu: redis cache created with Succeeded state" {
     run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.Cache/redis/${REDIS_NAME}"
     assert_success
     assert_output --partial "Microsoft.Cache/Redis"
     assert_output --partial "Succeeded"
     assert_output --partial "hostName"
+}
+
+@test "OpenTofu: mysql flexible server properties read back, so a second plan leaves the server unchanged" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.DBforMySQL/flexibleServers/${MYSQL_NAME}"
+    assert_success
+    assert_output --partial '"autoGrow":"Disabled"'
+    assert_output --partial '"backupRetentionDays":1'
+    assert_output --partial '"customWindow":"Enabled"'
+
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_mysql_flexible_server.mysql
+    assert_success
+    assert_output --partial "No changes"
 }
 
 @test "OpenTofu: search service created in the succeeded state with its endpoint" {
@@ -280,6 +317,8 @@ setup() {
     assert_equal "$(echo "$output" | jq -r '.properties.provisioningState')" "Succeeded"
     assert_equal "$(echo "$output" | jq -r '.properties.state')" "Active"
     assert_equal "$(echo "$output" | jq -r '.properties.hostName')" "${IOTHUB_NAME}.azure-devices.net"
+    assert_equal "$(echo "$output" | jq -r '.properties.routing.routes[0].name')" "floci-route"
+    assert_equal "$(echo "$output" | jq -r '.properties.routing.routes[0].condition')" '$body.temperature > 30'
 
     run tofu -chdir="$TOFU_DIR" output -raw iothub_hostname
     assert_success
@@ -366,6 +405,46 @@ setup() {
 
     run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.Devices/IotHubs/${IOTHUB_NAME}?api-version=2023-06-30"
     assert_failure
+}
+
+@test "OpenTofu: Cosmos DB account created Succeeded, with its data-plane endpoint" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.DocumentDB/databaseAccounts/${COSMOS_NAME}?api-version=2024-05-15"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.type')" "Microsoft.DocumentDB/databaseAccounts"
+    assert_equal "$(echo "$output" | jq -r '.kind')" "GlobalDocumentDB"
+    assert_equal "$(echo "$output" | jq -r '.properties.provisioningState')" "Succeeded"
+    endpoint="$(echo "$output" | jq -r '.properties.documentEndpoint')"
+    assert_equal "${endpoint##*/${COSMOS_NAME}}" "-cosmos/"
+
+    run tofu -chdir="$TOFU_DIR" output -raw cosmos_endpoint
+    assert_success
+    # azurerm reaches floci-az over https and the curl above over http: the endpoint follows the caller's scheme.
+    assert_equal "${output#*://}" "${endpoint#*://}"
+}
+
+@test "OpenTofu: a Cosmos DB database and container created through ARM are the ones the data plane serves" {
+    run curl -sf "${FLOCI_AZ_ENDPOINT}/${COSMOS_NAME}-cosmos/dbs/floci-db/colls/floci-items"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.partitionKey.paths[0]')" "/category"
+    assert_equal "$(echo "$output" | jq -r '.defaultTtl')" "3600"
+}
+
+@test "OpenTofu: the Cosmos DB primary key is the one the account lists" {
+    run curl -sf -X POST -H "Authorization: Bearer fake" \
+        "${FLOCI_AZ_ENDPOINT}/subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.DocumentDB/databaseAccounts/${COSMOS_NAME}/listKeys?api-version=2024-05-15"
+    assert_success
+    listed="$(echo "$output" | jq -r '.primaryMasterKey')"
+    run tofu -chdir="$TOFU_DIR" output -raw cosmos_primary_key
+    assert_success
+    assert_equal "$output" "$listed"
+}
+
+@test "OpenTofu: a plan after apply leaves the Cosmos DB resources unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_cosmosdb_account.cosmos \
+        -target=azurerm_cosmosdb_sql_database.cosmos -target=azurerm_cosmosdb_sql_container.cosmos
+    assert_success
+    assert_output --partial "No changes"
 }
 
 @test "OpenTofu: Service Bus namespace created Succeeded, with its endpoint and the root rule" {
@@ -652,6 +731,103 @@ setup() {
     run tofu plan -input=false -no-color -detailed-exitcode \
         -target=azurerm_service_plan.func -target=azurerm_application_insights.appi \
         -target=azurerm_linux_function_app.func
+    assert_success
+    assert_output --partial "No changes"
+}
+
+@test "OpenTofu: metric alert created global on the storage account with its static criterion" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.Insights/metricAlerts/floci-test-sa-transactions?api-version=2018-03-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.location')" "global"
+    assert_equal "$(echo "$output" | jq -r '.properties.scopes[0] | ascii_downcase | endswith("/storageaccounts/flocitestsa")')" "true"
+    assert_equal "$(echo "$output" | jq -r '.properties.criteria."odata.type"')" "Microsoft.Azure.Monitor.MultipleResourceMultipleMetricCriteria"
+    assert_equal "$(echo "$output" | jq -r '.properties.criteria.allOf[0].metricName')" "Transactions"
+    assert_equal "$(echo "$output" | jq -r '.tags.purpose')" "compat"
+}
+
+@test "OpenTofu: a plan after apply leaves the metric alert unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_monitor_metric_alert.sa_transactions
+    assert_success
+    assert_output --partial "No changes"
+}
+
+@test "OpenTofu: metric alert notifies the action group" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.Insights/metricAlerts/floci-test-sa-transactions?api-version=2018-03-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.actions[0].actionGroupId | ascii_downcase | endswith("/actiongroups/floci-test-ops")')" "true"
+}
+
+@test "OpenTofu: action group created global with its email and webhook receivers" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.Insights/actionGroups/floci-test-ops?api-version=2023-01-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.location')" "global"
+    assert_equal "$(echo "$output" | jq -r '.properties.groupShortName')" "flociops"
+    assert_equal "$(echo "$output" | jq -r '.properties.enabled')" "true"
+    assert_equal "$(echo "$output" | jq -r '.properties.emailReceivers[0].emailAddress')" "oncall@example.com"
+    assert_equal "$(echo "$output" | jq -r '.properties.emailReceivers[0].status')" "Enabled"
+    assert_equal "$(echo "$output" | jq -r '.properties.webhookReceivers[0].serviceUri')" "https://example.com/hook"
+    assert_equal "$(echo "$output" | jq -r '.tags.purpose')" "compat"
+}
+
+@test "OpenTofu: a plan after apply leaves the action group unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_monitor_action_group.ops
+    assert_success
+    assert_output --partial "No changes"
+}
+
+@test "OpenTofu: event grid system topic created for the storage account with a system-assigned identity" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.EventGrid/systemTopics/floci-test-systopic?api-version=2025-02-15"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.source | ascii_downcase | endswith("/storageaccounts/flocitestsa")')" "true"
+    assert_equal "$(echo "$output" | jq -r '.properties.topicType')" "Microsoft.Storage.StorageAccounts"
+    assert_equal "$(echo "$output" | jq -r '.identity.principalId | length > 0')" "true"
+}
+
+@test "OpenTofu: a plan after apply leaves the event grid system topic unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_eventgrid_system_topic.st
+    assert_success
+    assert_output --partial "No changes"
+}
+
+@test "OpenTofu: event hubs namespace created Succeeded with its network rule set" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.EventHub/namespaces/floci-test-ehns?api-version=2024-01-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.provisioningState')" "Succeeded"
+    assert_equal "$(echo "$output" | jq -r '.sku.name')" "Standard"
+
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.EventHub/namespaces/floci-test-ehns/networkRuleSets/default?api-version=2024-01-01"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.defaultAction')" "Allow"
+}
+
+@test "OpenTofu: the event hubs namespace connection string is the root rule's" {
+    run tofu -chdir="$TOFU_DIR" output -raw eventhub_namespace_connection_string
+    assert_success
+    assert_output --partial "SharedAccessKeyName=RootManageSharedAccessKey"
+}
+
+@test "OpenTofu: a plan after apply leaves the event hubs namespace unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_eventhub_namespace.eh
+    assert_success
+    assert_output --partial "No changes"
+}
+
+@test "OpenTofu: event subscription on the system topic stored with its storage queue destination" {
+    run arm_get "subscriptions/${SUB_ID}/resourceGroups/${RG_NAME}/providers/Microsoft.EventGrid/systemTopics/floci-test-systopic/eventSubscriptions/floci-test-systopic-sub?api-version=2025-02-15"
+    assert_success
+    assert_equal "$(echo "$output" | jq -r '.properties.provisioningState')" "Succeeded"
+    assert_equal "$(echo "$output" | jq -r '.properties.destination.endpointType')" "StorageQueue"
+    assert_equal "$(echo "$output" | jq -r '.properties.destination.properties.queueName')" "floci-test-queue"
+    assert_equal "$(echo "$output" | jq -r '.properties.filter.includedEventTypes[0]')" "Microsoft.Storage.BlobCreated"
+}
+
+@test "OpenTofu: a plan after apply leaves the system topic event subscription unchanged" {
+    cd "$TOFU_DIR"
+    run tofu plan -input=false -no-color -detailed-exitcode -target=azurerm_eventgrid_system_topic_event_subscription.sts
     assert_success
     assert_output --partial "No changes"
 }

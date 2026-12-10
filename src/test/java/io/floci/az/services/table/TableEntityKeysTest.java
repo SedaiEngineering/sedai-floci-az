@@ -1,17 +1,19 @@
 package io.floci.az.services.table;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.HybridStorage;
-import io.floci.az.core.storage.InMemoryStorage;
-import io.floci.az.core.storage.PersistentStorage;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.WalStorage;
+import io.floci.core.storage.HybridStorage;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.WalDialect;
+import io.floci.core.storage.WalStorage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -28,7 +30,7 @@ class TableEntityKeysTest {
 
     private static final String NS_PREFIX = "__ns__:";
     private static final TypeReference<Map<String, StoredObject>> TYPE_REF = new TypeReference<>() {};
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
 
     @Test
     void keysContainingTheSeparatorDoNotCollide() {
@@ -215,7 +217,7 @@ class TableEntityKeysTest {
             case "persistent" -> new PersistentStorage<>(dir.resolve("table.json"), TYPE_REF);
             case "hybrid" -> new HybridStorage<>(dir.resolve("table.json"), TYPE_REF, 60_000);
             case "wal" -> new WalStorage<>(dir.resolve("table-snapshot.json"), dir.resolve("table.wal"),
-                    TYPE_REF, 60_000);
+                    TYPE_REF, 60_000, WalDialect.AZURE_BINARY);
             default -> throw new IllegalArgumentException(mode);
         };
         backend.load();

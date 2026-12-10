@@ -1,26 +1,30 @@
 package io.floci.az.services.table;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureErrorResponse;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
 import io.floci.az.core.SignedIdentifiers;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.XmlBuilder;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.az.core.auth.AuthenticationFailed;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import javax.xml.stream.XMLStreamException;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -58,7 +62,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
     private static final String X_HTTP_METHOD = "X-HTTP-Method";
 
     private final StorageBackend<String, StoredObject> store;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
 
     private final EmulatorConfig config;
     private final Object writeLock = new Object();
@@ -100,6 +104,14 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
         Map<String, String> query = request.queryParams();
 
         LOGGER.infof("TableService handling: %s %s", method, path);
+
+        // Behind the switch: without it, floci-az has always served a SAS outside its time window here.
+        if (config.strictStorageKeys() && request.authContext() != null && !request.authContext().isValid()) {
+            return Response.fromResponse(AuthenticationFailed.odata())
+                    .header("x-ms-version", request.headers().getHeaderString("x-ms-version"))
+                    .header("DataServiceVersion", "3.0;")
+                    .build();
+        }
 
         // Feature 6: $batch routing
         if ("$batch".equals(path) && "POST".equalsIgnoreCase(method)) {
@@ -217,8 +229,45 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
         };
     }
 
-    private boolean tableExists(String accountName, String tableName) {
+    /** Whether {@code tableName} exists in {@code accountName}. */
+    public boolean tableExists(String accountName, String tableName) {
         return store.get(nsKey(accountName, tableName)).isPresent();
+    }
+
+    /**
+     * The entities of a table that match an OData {@code $filter} (all of them when it is null or blank), by
+     * PartitionKey and RowKey, as Query Entities sees them, for services that read tables in-process. Each is the
+     * stored entity: its properties, {@code PartitionKey}, {@code RowKey}, {@code Timestamp} and the
+     * {@code @odata.type} annotations it was sent with. A filter that does not parse matches every entity, as it
+     * does for Query Entities.
+     */
+    public List<Map<String, Object>> entities(String accountName, String tableName, String filter) {
+        return filteredEntities(accountName, tableName, ODataFilter.compile(filter)).stream()
+                .map(TableModel.EntityWithMeta::entity)
+                .toList();
+    }
+
+    private List<TableModel.EntityWithMeta> filteredEntities(String accountName, String tableName,
+                                                             Predicate<Map<String, Object>> filter) {
+        String keyPrefix = objKey(accountName, tableName, "");
+        return store.scan(k -> k.startsWith(keyPrefix)).stream()
+                .map(so -> {
+                    try {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> entity = objectMapper.readValue(so.data(), Map.class);
+                        return new TableModel.EntityWithMeta(entity, so);
+                    } catch (JacksonException e) {
+                        return null;
+                    }
+                })
+                .filter(Objects::nonNull)
+                .filter(em -> filter.test(em.entity()))
+                .sorted(Comparator
+                        .comparing((TableModel.EntityWithMeta em) ->
+                                (String) em.entity().getOrDefault("PartitionKey", ""))
+                        .thenComparing(em ->
+                                (String) em.entity().getOrDefault("RowKey", "")))
+                .collect(Collectors.toList());
     }
 
     /**
@@ -287,7 +336,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
                     .entity(new TableModel.TableItem(req.TableName()))
                     .header("Preference-Applied", "return-content")
                     .build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -372,7 +421,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
         try {
             identifiers = SignedIdentifiers.parse(
                     new String(request.bodyStream().readAllBytes(), StandardCharsets.UTF_8));
-        } catch (IOException | XMLStreamException e) {
+        } catch (IOException | XMLStreamException | JacksonException e) {
             LOGGER.debugv("Rejecting table ACL body for {0}: {1}", tableName, e.getMessage());
             return SignedIdentifiers.invalidXmlDocument().toXmlResponse(Response.Status.BAD_REQUEST.getStatusCode());
         }
@@ -436,7 +485,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
                         .header("Preference-Applied", "return-content")
                         .build();
             }
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -465,7 +514,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
                     .type(MediaType.APPLICATION_JSON)
                     .header("ETag", etag)
                     .build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -475,8 +524,6 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
      * and $top + server-side pagination with continuation tokens.
      */
     private Response queryEntities(AzureRequest request, String tableName) {
-        String keyPrefix = objKey(request.accountName(), tableName, "");
-
         // Feature 1: compile $filter predicate
         String filterParam = request.queryParams().get("$filter");
         Predicate<Map<String, Object>> filterPred = ODataFilter.compile(filterParam);
@@ -509,24 +556,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
         // Scan → deserialize keeping EntityWithMeta → filter → sort
         List<TableModel.EntityWithMeta> sorted;
         try {
-            sorted = store.scan(k -> k.startsWith(keyPrefix)).stream()
-                    .map(so -> {
-                        try {
-                            @SuppressWarnings("unchecked")
-                            Map<String, Object> entity = objectMapper.readValue(so.data(), Map.class);
-                            return new TableModel.EntityWithMeta(entity, so);
-                        } catch (IOException e) {
-                            return null;
-                        }
-                    })
-                    .filter(Objects::nonNull)
-                    .filter(em -> filterPred.test(em.entity()))
-                    .sorted(Comparator
-                            .comparing((TableModel.EntityWithMeta em) ->
-                                    (String) em.entity().getOrDefault("PartitionKey", ""))
-                            .thenComparing(em ->
-                                    (String) em.entity().getOrDefault("RowKey", "")))
-                    .collect(Collectors.toList());
+            sorted = filteredEntities(request.accountName(), tableName, filterPred);
         } catch (Exception e) {
             return Response.serverError().build();
         }
@@ -696,7 +726,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
             return Response.noContent()
                     .header("ETag", etag)
                     .build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -738,7 +768,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
                         .type(MediaType.APPLICATION_JSON)
                         .entity(objectMapper.writeValueAsString(errorBody))
                         .build();
-            } catch (IOException e) {
+            } catch (JacksonException e) {
                 return Response.status(412).build();
             }
         }
@@ -1004,7 +1034,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
                     .entity(entity)
                     .header("ETag", etag)
                     .build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -1058,7 +1088,7 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
                     new StoredObject(key, objectMapper.writeValueAsBytes(entity), Map.of(), Instant.now(), etag));
 
             return Response.noContent().header("ETag", etag).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             return Response.serverError().build();
         }
     }
@@ -1168,11 +1198,11 @@ public class TableServiceHandler implements AzureServiceHandler, Resettable {
         try {
             JsonNode body = entity instanceof String s ? objectMapper.readTree(s) : objectMapper.valueToTree(entity);
             JsonNode message = body.path("odata.error").path("message");
-            if (message instanceof ObjectNode messageNode && message.path("value").isTextual()) {
-                messageNode.put("value", failedIdx + ":" + message.path("value").asText());
+            if (message instanceof ObjectNode messageNode && message.path("value").isString()) {
+                messageNode.put("value", failedIdx + ":" + message.path("value").asString());
             }
             return objectMapper.writeValueAsString(body);
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (JacksonException | IllegalArgumentException e) {
             LOGGER.debugv("Batch error body is not an OData error, returning it unchanged: {0}", e.getMessage());
             return entity.toString();
         }

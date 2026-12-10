@@ -82,7 +82,7 @@ class MySqlCompatibilityTest {
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
-        send("POST", BASE + "/_admin/reset", null);
+        send("POST", BASE + "/_floci/state/reset", null);
 
         String serverBody = String.format(
             "{\"location\":\"eastus\","
@@ -191,12 +191,11 @@ class MySqlCompatibilityTest {
     void jdbcDdlAndDml() throws Exception {
         assumeTrue(appJdbcUrl != null, "server setup did not complete — skipping");
 
-        // The emulator registers the database in state but does NOT execute CREATE DATABASE
-        // inside the container — that is the application's responsibility (Flyway, Liquibase,
-        // migrations, etc.). We create it here to simulate what a migration tool would do.
+        // The ARM PUT created the database inside the server, as Azure does: connect to it straight away.
         try (Connection admin = DriverManager.getConnection(defaultJdbcUrl);
-             Statement st = admin.createStatement()) {
-            st.execute("CREATE DATABASE IF NOT EXISTS " + DB);
+             Statement st = admin.createStatement();
+             ResultSet rs = st.executeQuery("SHOW DATABASES LIKE '" + DB + "'")) {
+            assertTrue(rs.next(), "the ARM PUT should have created database " + DB);
         }
 
         try (Connection conn = DriverManager.getConnection(appJdbcUrl)) {
@@ -342,17 +341,28 @@ class MySqlCompatibilityTest {
         HttpResponse<String> getResp = send("GET",
             ARM_BASE + "/flexibleServers/" + SERVER + "/databases/" + DB + API, null);
         assertEquals(404, getResp.statusCode());
+        // Read the connection string again: an earlier test rotated the admin password.
+        HttpResponse<String> connectResp = send("GET",
+            BASE + "/devstoreaccount1-mysql/flexibleServers/" + SERVER + "/connect", null);
+        assertEquals(200, connectResp.statusCode(), "/connect failed: " + connectResp.body());
+        String jdbcUrl = extractField(connectResp.body(), "jdbcUrl");
+        assertNotNull(jdbcUrl, "jdbcUrl missing from /connect response");
+        try (Connection admin = DriverManager.getConnection(jdbcUrl);
+             Statement st = admin.createStatement();
+             ResultSet rs = st.executeQuery("SHOW DATABASES LIKE '" + DB + "'")) {
+            assertFalse(rs.next(), "the ARM DELETE should have dropped database " + DB);
+        }
     }
 
     @Test
     @Order(80)
-    @DisplayName("_admin/reset wipes all MySQL state and frees the server name")
+    @DisplayName("/_floci/state/reset wipes all MySQL state and frees the server name")
     void adminResetClearsState() throws Exception {
         HttpResponse<String> before = send("GET", ARM_BASE + "/flexibleServers/" + SERVER + API, null);
         assertEquals(200, before.statusCode(), "Server should exist before reset: " + before.body());
 
-        HttpResponse<String> resetResp = send("POST", BASE + "/_admin/reset", null);
-        assertEquals(204, resetResp.statusCode(), "/_admin/reset should return 204: " + resetResp.body());
+        HttpResponse<String> resetResp = send("POST", BASE + "/_floci/state/reset", null);
+        assertEquals(200, resetResp.statusCode(), "/_floci/state/reset should return 200: " + resetResp.body());
 
         HttpResponse<String> afterServer = send("GET", ARM_BASE + "/flexibleServers/" + SERVER + API, null);
         assertEquals(404, afterServer.statusCode(), "Server should be gone after reset: " + afterServer.body());

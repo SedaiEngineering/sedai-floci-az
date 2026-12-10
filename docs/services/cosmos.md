@@ -66,6 +66,46 @@ http://localhost:4577/{accountName}-cosmos
 Default account: `devstoreaccount1`  
 Default endpoint: `http://localhost:4577/devstoreaccount1-cosmos`
 
+## Management plane (Microsoft.DocumentDB)
+
+`az cosmosdb`, the azurerm resources `azurerm_cosmosdb_account`, `azurerm_cosmosdb_sql_database` and
+`azurerm_cosmosdb_sql_container`, and the management SDKs reach floci-az's ARM endpoint:
+
+| Operation | Path under `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.DocumentDB` |
+|---|---|
+| Create or update, get, update (PATCH), delete an account | `databaseAccounts/{account}` |
+| List accounts in a resource group or a subscription | `databaseAccounts` |
+| Keys, read-only keys, connection strings | `databaseAccounts/{account}/listKeys`, `readonlykeys`, `listConnectionStrings` |
+| Create, get, list, delete a SQL database | `databaseAccounts/{account}/sqlDatabases[/{db}]` |
+| Create or replace, get, list, delete a SQL container | `databaseAccounts/{account}/sqlDatabases/{db}/containers[/{c}]` |
+| Read or set throughput | `.../sqlDatabases/{db}[/containers/{c}]/throughputSettings/default` |
+
+`HEAD /providers/Microsoft.DocumentDB/databaseAccountNames/{account}` answers whether an account in any subscription
+holds a name (`az cosmosdb check-name-exists`, and azurerm before every create).
+
+An ARM account is the data-plane account of the same name. Its `documentEndpoint`, and the endpoint of every one of
+its locations, is `http://localhost:4577/{account}-cosmos/` as the caller reached floci-az. Its databases and containers
+are the data plane's own records, so a container created with `azurerm_cosmosdb_sql_container` is the one an SDK
+writes to, and a database an SDK creates is listed by `az cosmosdb sql database list`. Deleting an account deletes its
+databases, containers and documents.
+
+A container created through ARM needs `properties.resource.partitionKey.paths`, as in Azure. The data plane still
+defaults a missing partition key to `/id`. Database and container names are case-sensitive on both planes, so `Items`
+and `items` are two containers, each with its own options and throughput.
+
+How it departs from Azure:
+
+- Every write finishes before the response: the body already reads `Succeeded` and no polling header is sent.
+- Every account answers the well-known emulator key
+  (`C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==`), and the data plane
+  checks no key. Keys cannot be regenerated.
+- Throughput is stored and answered, never enforced. A database or container created without throughput answers
+  `404` on `throughputSettings/default`, as one sharing its database's throughput does in Azure.
+- Only the NoSQL API is served. An account of another kind is stored, but its MongoDB, Cassandra, Gremlin and Table
+  resources are not.
+- The Java SDK drops the path of its endpoint, so it always reaches account `devstoreaccount1` (see
+  [Endpoint](#endpoint)), whatever account it was configured with.
+
 ## SDK Connection
 
 === "Java"
@@ -383,6 +423,20 @@ immediately (and no longer block re-creating the same id). Physical deletion is 
 expired document is purged when a read next encounters it: mirroring Azure's contract that
 expired items leave query results at once while background deletion timing is unspecified.
 
+## Change feed
+
+The NoSQL API serves the change feed in latest-version mode. The Java SDK's `queryChangeFeed` (pull model) and
+its change feed processor work, with `handleChanges` and with `handleLatestVersionChanges`; the other SDKs send
+the same requests for their pull model.
+
+- Each item appears once, at the position of its last write: an item updated twice shows up once, with its latest
+  content. Deletes are not shown, as in Azure's latest-version mode.
+- Every write to a container takes the next position in that container's log, persisted with the item, so a
+  continuation stays valid across a restart with persistent storage. Recreating a container starts its feed over.
+- Start from the beginning, from now, from a continuation, or from a point in time. A partition key limits the
+  feed to that logical partition. A container has one partition key range, so a feed range covers all of it.
+- The lease container a processor uses is an ordinary container (partitioned by `/id`, as the SDKs expect).
+
 ## Storage Mode
 
 ```yaml
@@ -410,12 +464,12 @@ request. Two APIs are **embedded** (NoSQL and Table): in-process, no Docker pull
 
 ### Docker-backed engines
 
-| Variable                                              | Default | Engine image                | Native port |
-|-------------------------------------------------------|---------|-----------------------------|-------------|
-| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_MONGODB_ENABLED`    | `false` | `mongo:7`                   | `27017`     |
-| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_POSTGRESQL_ENABLED` | `false` | `citusdata/citus`           | `5432`      |
-| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_CASSANDRA_ENABLED`  | `false` | `scylladb/scylla:6.2`       | `9042`      |
-| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_GREMLIN_ENABLED`    | `false` | `tinkerpop/gremlin-server`  | `8182`      |
+| Variable                                              | Default | Engine image                     | Native port |
+|-------------------------------------------------------|---------|----------------------------------|-------------|
+| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_MONGODB_ENABLED`    | `false` | `mongo:7`                        | `27017`     |
+| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_POSTGRESQL_ENABLED` | `false` | `citusdata/citus:12`             | `5432`      |
+| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_CASSANDRA_ENABLED`  | `false` | `scylladb/scylla:6.2`            | `9042`      |
+| `FLOCI_AZ_SERVICES_COSMOS_ENGINES_GREMLIN_ENABLED`    | `false` | `tinkerpop/gremlin-server:3.7.8` | `8182`      |
 
 You can override the Docker image or host port for any Docker-backed engine:
 
@@ -522,7 +576,7 @@ Azure Storage connection string format.
 
 - **Stored procedures, triggers, and UDFs** are stored but not executed (see [Server-side scripts](#server-side-scripts)).
 - **JOIN** with nested arrays is not supported.
-- **Change feed** is not emulated.
+- **Change feed** serves latest-version mode only: the all-versions-and-deletes (full fidelity) mode is not emulated.
 - **Full-text search, vector search, and geospatial queries** are not supported.
 - **RU/s throughput governance and multi-region replication** are out of scope.
 - Partition key paths must be a single top-level field (e.g. `/category`), not nested paths.

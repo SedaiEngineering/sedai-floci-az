@@ -1,12 +1,13 @@
 package io.floci.az.services.table;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBatch;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -77,7 +78,7 @@ final class TableEntityKeys {
             });
         }
         if (!puts.isEmpty()) {
-            store.applyBatch(puts, deletes);
+            store.apply(StorageBatch.of(puts, deletes));
             LOGGER.infov("Migrated {0} table entities to the collision-free storage key encoding", puts.size());
         }
         return puts.size();
@@ -155,7 +156,7 @@ final class TableEntityKeys {
         }));
         if (moves.isEmpty()) {
             if (!puts.isEmpty()) {
-                store.applyBatch(puts, deletes);
+                store.apply(StorageBatch.of(puts, deletes));
             }
             return 0;
         }
@@ -176,7 +177,7 @@ final class TableEntityKeys {
                 });
             }
         }
-        store.applyBatch(puts, deletes);
+        store.apply(StorageBatch.of(puts, deletes));
         LOGGER.infov("Moved {0} tables to case-insensitive storage keys", moves.size());
         return moves.size();
     }
@@ -197,12 +198,12 @@ final class TableEntityKeys {
             JsonNode entity = objectMapper.readTree(stored.data());
             JsonNode partitionKey = entity == null ? null : entity.get("PartitionKey");
             JsonNode rowKey = entity == null ? null : entity.get("RowKey");
-            if (partitionKey == null || !partitionKey.isTextual() || rowKey == null || !rowKey.isTextual()) {
+            if (partitionKey == null || !partitionKey.isString() || rowKey == null || !rowKey.isString()) {
                 LOGGER.warnv("Table entity {0} has no PartitionKey/RowKey, leaving its storage key unchanged", storeKey);
                 return null;
             }
-            return entityKey(partitionKey.asText(), rowKey.asText());
-        } catch (IOException e) {
+            return entityKey(partitionKey.asString(), rowKey.asString());
+        } catch (JacksonException e) {
             LOGGER.warnv(e, "Table entity {0} is not valid JSON, leaving its storage key unchanged", storeKey);
             return null;
         }

@@ -1,10 +1,10 @@
 package io.floci.az.services.keyvault;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.core.AzureRequest;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.StoredObject;
-import io.floci.az.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBatch;
 import jakarta.ws.rs.core.Response;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.x500.X500Name;
@@ -20,6 +20,8 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -48,7 +50,7 @@ import java.util.UUID;
 /** Self-signed certificate lifecycle, with addressable matching keys and secrets. */
 final class KeyVaultCertificates {
     private static final Logger LOG = Logger.getLogger(KeyVaultCertificates.class);
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = JacksonConfig.jsonMapper();
     private final StorageBackend<String, StoredObject> store;
 
     KeyVaultCertificates(StorageBackend<String, StoredObject> store) {
@@ -230,7 +232,7 @@ final class KeyVaultCertificates {
         addVersion(puts, account, "keys", name, version, jwk, metadata);
         addVersion(puts, account, "secrets", name, version, Map.of("value", secret, "contentType", contentType, "tags", tags), metadata);
         addVersion(puts, account, "certificates", name, version, bundle, metadata);
-        store.applyBatch(puts, Set.of());
+        store.apply(StorageBatch.of(puts, Set.of()));
         return Response.status(202).entity(operation(account, name, bundle)).build();
     }
 
@@ -297,7 +299,7 @@ final class KeyVaultCertificates {
                 deletes.add(object.key());
             }
         }
-        store.applyBatch(puts, deletes);
+        store.apply(StorageBatch.of(puts, deletes));
         return ok(deleted);
     }
 
@@ -331,7 +333,7 @@ final class KeyVaultCertificates {
             }
         }
         deletes.add(root);
-        store.applyBatch(puts, deletes);
+        store.apply(StorageBatch.of(puts, deletes));
         return recover ? ok(read(store.get(base(account, "certificates", name)).orElseThrow())) : Response.noContent().build();
     }
 

@@ -214,6 +214,29 @@ resource "azurerm_linux_virtual_machine" "vm" {
   }
 }
 
+# protected_settings is write-only: Azure never returns it, and neither does floci-az. The script is the only
+# entry point: Custom Script refuses one that also sets commandToExecute.
+resource "azurerm_virtual_machine_extension" "vm_script" {
+  name                       = "floci-test-vm-script"
+  virtual_machine_id         = azurerm_linux_virtual_machine.vm.id
+  publisher                  = "Microsoft.Azure.Extensions"
+  type                       = "CustomScript"
+  type_handler_version       = "2.1"
+  auto_upgrade_minor_version = true
+
+  settings = jsonencode({
+    timestamp = 20261208
+  })
+
+  protected_settings = jsonencode({
+    script = "ZWNobyBmbG9jaQ=="
+  })
+
+  tags = {
+    purpose = "compat"
+  }
+}
+
 resource "azurerm_redis_cache" "redis" {
   name                = "floci-test-redis"
   resource_group_name = azurerm_resource_group.rg.name
@@ -223,6 +246,30 @@ resource "azurerm_redis_cache" "redis" {
   sku_name            = "Basic"
   enable_non_ssl_port = true
   minimum_tls_version = "1.2"
+}
+
+# azurerm dereferences storage.autoGrow, autoIoScaling and logOnDisk on every read, so a server answered without
+# them crashes the provider. The non-default values check that each one is stored.
+resource "azurerm_mysql_flexible_server" "mysql" {
+  name                   = "floci-test-mysql"
+  resource_group_name    = azurerm_resource_group.rg.name
+  location               = azurerm_resource_group.rg.location
+  version                = "8.0.21"
+  administrator_login    = "mysqladmin"
+  administrator_password = "FlociAz_Strong123!"
+  sku_name               = "B_Standard_B1ms"
+  backup_retention_days  = 1
+
+  storage {
+    size_gb           = 32
+    auto_grow_enabled = false
+  }
+
+  maintenance_window {
+    day_of_week  = 3
+    start_hour   = 2
+    start_minute = 30
+  }
 }
 
 resource "azurerm_postgresql_flexible_server" "pg" {
@@ -698,6 +745,16 @@ resource "azurerm_iothub" "iothub" {
     name     = "S1"
     capacity = 1
   }
+
+  # Inline, so the route adds no hub write: azurerm waits about two minutes after each one, and the separate
+  # azurerm_iothub_route resource would write the hub again.
+  route {
+    name           = "floci-route"
+    source         = "DeviceMessages"
+    condition      = "$body.temperature > 30"
+    endpoint_names = ["events"]
+    enabled        = true
+  }
 }
 
 output "iothub_id" {
@@ -710,6 +767,51 @@ output "iothub_hostname" {
 
 output "iothub_owner_primary_key" {
   value     = one([for policy in azurerm_iothub.iothub.shared_access_policy : policy.primary_key if policy.key_name == "iothubowner"])
+  sensitive = true
+}
+
+# The account's data plane is served at {endpoint}, i.e. /floci-test-cosmos-cosmos/ on floci-az; its database and
+# container are the data plane's own. azurerm waits 30 s after the account PUT before it polls, whatever the answer.
+resource "azurerm_cosmosdb_account" "cosmos" {
+  name                = "floci-test-cosmos"
+  location            = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+  offer_type          = "Standard"
+  kind                = "GlobalDocumentDB"
+  tags                = { env = "floci-test" }
+
+  consistency_policy {
+    consistency_level = "Session"
+  }
+
+  geo_location {
+    location          = azurerm_resource_group.rg.location
+    failover_priority = 0
+  }
+}
+
+resource "azurerm_cosmosdb_sql_database" "cosmos" {
+  name                = "floci-db"
+  resource_group_name = azurerm_resource_group.rg.name
+  account_name        = azurerm_cosmosdb_account.cosmos.name
+}
+
+resource "azurerm_cosmosdb_sql_container" "cosmos" {
+  name                = "floci-items"
+  resource_group_name = azurerm_resource_group.rg.name
+  account_name        = azurerm_cosmosdb_account.cosmos.name
+  database_name       = azurerm_cosmosdb_sql_database.cosmos.name
+  partition_key_path  = "/category"
+  throughput          = 400
+  default_ttl         = 3600
+}
+
+output "cosmos_endpoint" {
+  value = azurerm_cosmosdb_account.cosmos.endpoint
+}
+
+output "cosmos_primary_key" {
+  value     = azurerm_cosmosdb_account.cosmos.primary_key
   sensitive = true
 }
 
@@ -803,6 +905,59 @@ resource "azurerm_application_insights" "appi" {
   daily_data_cap_in_gb = 5
 }
 
+resource "azurerm_monitor_action_group" "ops" {
+  name                = "floci-test-ops"
+  resource_group_name = azurerm_resource_group.rg.name
+  short_name          = "flociops"
+
+  email_receiver {
+    name                    = "oncall"
+    email_address           = "oncall@example.com"
+    use_common_alert_schema = true
+  }
+
+  webhook_receiver {
+    name        = "hook"
+    service_uri = "https://example.com/hook"
+  }
+
+  tags = {
+    purpose = "compat"
+  }
+}
+
+resource "azurerm_monitor_metric_alert" "sa_transactions" {
+  name                = "floci-test-sa-transactions"
+  resource_group_name = azurerm_resource_group.rg.name
+  scopes              = [azurerm_storage_account.sa.id]
+  description         = "Storage account transactions above the threshold"
+  severity            = 2
+  frequency           = "PT5M"
+  window_size         = "PT15M"
+
+  criteria {
+    metric_namespace = "Microsoft.Storage/storageAccounts"
+    metric_name      = "Transactions"
+    aggregation      = "Total"
+    operator         = "GreaterThan"
+    threshold        = 50
+
+    dimension {
+      name     = "ApiName"
+      operator = "Include"
+      values   = ["*"]
+    }
+  }
+
+  action {
+    action_group_id = azurerm_monitor_action_group.ops.id
+  }
+
+  tags = {
+    purpose = "compat"
+  }
+}
+
 resource "azurerm_linux_function_app" "func" {
   name                       = "floci-test-func"
   resource_group_name        = azurerm_resource_group.rg.name
@@ -825,5 +980,61 @@ resource "azurerm_linux_function_app" "func" {
     application_stack {
       python_version = "3.11"
     }
+  }
+}
+
+# A system topic for the storage account's events, with a system-assigned identity: azurerm reads
+# back its source, topic type, metric resource id and principal, and a plan after apply checks them.
+resource "azurerm_eventgrid_system_topic" "st" {
+  name                   = "floci-test-systopic"
+  resource_group_name    = azurerm_resource_group.rg.name
+  location               = azurerm_resource_group.rg.location
+  source_arm_resource_id = azurerm_storage_account.sa.id
+  topic_type             = "Microsoft.Storage.StorageAccounts"
+
+  identity {
+    type = "SystemAssigned"
+  }
+}
+
+# An Event Hubs namespace with its network rule set: azurerm writes the rule set after the namespace, reads both
+# back with the root rule's keys, and a plan after apply checks that all three read back what was sent.
+resource "azurerm_eventhub_namespace" "eh" {
+  name                = "floci-test-ehns"
+  location            = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+  sku                 = "Standard"
+  capacity            = 1
+
+  network_rulesets {
+    default_action                 = "Allow"
+    public_network_access_enabled  = true
+    trusted_service_access_enabled = false
+  }
+}
+
+output "eventhub_namespace_connection_string" {
+  value     = azurerm_eventhub_namespace.eh.default_primary_connection_string
+  sensitive = true
+}
+
+# An event subscription on the system topic, delivering blob-created events to the storage queue. floci-az raises
+# no events, so nothing is delivered; azurerm still writes it, reads it back (with getFullUrl, which answers 400 for
+# a destination other than a WebHook) and a plan after apply checks it. The destination is the storage queue rather
+# than the Service Bus topic because the Service Bus namespace is destroyed by an earlier test, which would take the
+# subscription with it.
+resource "azurerm_eventgrid_system_topic_event_subscription" "sts" {
+  name                 = "floci-test-systopic-sub"
+  system_topic         = azurerm_eventgrid_system_topic.st.name
+  resource_group_name  = azurerm_resource_group.rg.name
+  included_event_types = ["Microsoft.Storage.BlobCreated"]
+
+  storage_queue_endpoint {
+    storage_account_id = azurerm_storage_account.sa.id
+    queue_name         = azurerm_storage_queue.sq.name
+  }
+
+  subject_filter {
+    subject_begins_with = "/blobServices/default/containers/uploads/"
   }
 }

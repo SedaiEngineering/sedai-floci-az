@@ -1,8 +1,8 @@
 package io.floci.az.services.apim;
 
 import io.floci.az.core.arm.ArmResourceStore;
-import io.floci.az.core.storage.StorageFactory;
 import io.floci.az.services.apim.ApiManagementModels.ApimDeletedService;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,7 +46,7 @@ class ApiManagementDeletedServicesTest {
 
     @BeforeEach
     void reset() {
-        given().post("/_admin/reset").then().statusCode(204);
+        given().post("/_floci/state/reset").then().statusCode(200);
     }
 
     @Test

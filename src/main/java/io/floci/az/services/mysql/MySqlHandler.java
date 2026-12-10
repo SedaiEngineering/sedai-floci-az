@@ -1,10 +1,9 @@
 package io.floci.az.services.mysql;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.config.EmulatorConfig;
 import io.floci.az.core.AzureRequest;
 import io.floci.az.core.AzureServiceHandler;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.ServiceRoutes;
 import io.floci.az.core.arm.ArmErrors;
@@ -24,6 +23,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.time.Instant;
@@ -61,7 +62,7 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
     private final MySqlServerManager serverManager;
     private final GlobalNameRegistry names;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     private final ConcurrentHashMap<String, Object> startLocks = new ConcurrentHashMap<>();
 
@@ -153,7 +154,7 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
     private Response handleCheckNameAvailability(AzureRequest request) {
         try {
             JsonNode body = readBody(request.bodyStream());
-            String name = body.path("name").asText();
+            String name = body.path("name").asString();
             boolean available = names.owner(cloud(request), CloudSuffix.MYSQL, name).isEmpty();
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("nameAvailable", available);
@@ -198,23 +199,23 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
             }
 
             if (isNew) {
-                String login    = props.path("administratorLogin").asText();
-                String password = props.path("administratorLoginPassword").asText();
+                String login    = props.path("administratorLogin").asString();
+                String password = props.path("administratorLoginPassword").asString();
                 if (login.isBlank())    return badRequest("administratorLogin is required");
                 if (password.isBlank()) return badRequest("administratorLoginPassword is required");
 
-                String location = body.path("location").asText(defaults.defaultLocation(request.scope()));
-                String version  = props.path("version").asText("8.0.21");
+                String location = body.path("location").asString(defaults.defaultLocation(request.scope()));
+                String version  = props.path("version").asString("8.0.21");
                 int storageGB   = props.path("storage").path("storageSizeGB").asInt(20);
-                String skuName  = sku.path("name").asText("Standard_B1ms");
-                String skuTier  = sku.path("tier").asText("Burstable");
+                String skuName  = sku.path("name").asString("Standard_B1ms");
+                String skuTier  = sku.path("tier").asString("Burstable");
 
                 MySqlState.ServerEntry entry = new MySqlState.ServerEntry(
                     serverName, sub, rg, location, version, login, password,
                     skuName, skuTier, storageGB,
                     null, 0, "localhost", tags,
                     new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), new ConcurrentHashMap<>(),
-                    Instant.now());
+                    Instant.now(), MySqlServerSettings.created(props));
                 // The gate reserved the name already for an ARM create (this finds it OWNED); a create outside the
                 // gate reserves it here, so an ARM create in flight and this one cannot both claim it.
                 GlobalNameRegistry.Reservation reservation = names.reserve(cloud(request), CloudSuffix.MYSQL,
@@ -238,7 +239,7 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
                 }
             }
 
-            String password = props.path("administratorLoginPassword").asText("");
+            String password = props.path("administratorLoginPassword").asString("");
 
             // Rotate-then-commit runs under the start lock so a concurrent /connect or GET
             // cannot start a container with the pre-update password between the rotation
@@ -257,10 +258,10 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
                     return notFound("Server '" + serverName + "' not found");
                 }
                 MySqlState.ServerEntry live = current.get();
-                String version  = props.path("version").asText(live.version());
+                String version  = props.path("version").asString(live.version());
                 int storageGB   = props.path("storage").path("storageSizeGB").asInt(live.storageSizeGB());
-                String skuName  = sku.path("name").asText(live.skuName());
-                String skuTier  = sku.path("tier").asText(live.skuTier());
+                String skuName  = sku.path("name").asString(live.skuName());
+                String skuTier  = sku.path("tier").asString(live.skuTier());
                 Map<String, String> mergedTags = body.has("tags") ? tags : live.tags();
 
                 boolean passwordChanged = !password.isBlank()
@@ -275,7 +276,7 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
                     skuName, skuTier, storageGB,
                     live.containerId(), live.hostPort(), live.host(), mergedTags,
                     live.databases(), live.firewallRules(), live.configurations(),
-                    live.createdAt());
+                    live.createdAt(), live.settings().updated(props));
                 // Delete does not take the start lock, so the server can go away while the
                 // rotation runs. Writing it back would resurrect a name another scope may claim.
                 if (!state.replaceServer(live, updated)) {
@@ -419,16 +420,34 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
         try {
             JsonNode body  = readBody(request.bodyStream());
             JsonNode props = body.path("properties");
-            String charset   = props.path("charset").asText("");
-            String collation = props.path("collation").asText("");
+            String charset   = props.path("charset").asString("");
+            String collation = props.path("collation").asString("");
 
-            boolean isNew = !state.databaseExists(serverName, dbName);
-            MySqlState.DatabaseEntry db = MySqlState.DatabaseEntry.create(
-                dbName, serverName, charset, collation);
-            state.putDatabase(serverName, db);
+            // On Azure the database exists once the PUT completes, so a running server creates it now. charset
+            // and collation are kept as sent; the database takes the server's defaults. The engine change and the
+            // state write happen under the server's lock, so a concurrent PUT or DELETE cannot leave them apart.
+            // The server is read again inside the lock: a container that started while this request waited
+            // (a restored server brought up by /connect) is only visible there.
+            boolean isNew;
+            MySqlState.DatabaseEntry db;
+            MySqlState.ServerEntry server;
+            synchronized (serverLock(serverName)) {
+                Optional<MySqlState.ServerEntry> current = server(request, serverName);
+                if (current.isEmpty()) {
+                    return notFound("Server '" + serverName + "' not found");
+                }
+                server = current.get();
+                isNew = !state.databaseExists(serverName, dbName);
+                String name = storedDatabaseName(serverName, dbName);
+                if (hasDataPlane(server)) {
+                    serverManager.createDatabase(server, name);
+                }
+                db = MySqlState.DatabaseEntry.create(name, serverName, charset, collation);
+                state.putDatabase(serverName, db);
+            }
 
             return Response.status(isNew ? 201 : 200)
-                .entity(databaseResponse(db, serverOpt.get()))
+                .entity(databaseResponse(db, server))
                 .build();
         } catch (Exception e) {
             LOG.errorf(e, "Error creating database %s on server %s", dbName, serverName);
@@ -447,10 +466,58 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
     private Response deleteDatabase(AzureRequest request, String serverName, String dbName) {
         Optional<MySqlState.ServerEntry> serverOpt = server(request, serverName);
         if (serverOpt.isEmpty()) return notFound("Server '" + serverName + "' not found");
-        if (!state.databaseExists(serverName, dbName))
-            return notFound("Database '" + dbName + "' not found");
-        state.removeDatabase(serverName, dbName);
+        synchronized (serverLock(serverName)) {
+            // Read again inside the lock, for the container a concurrent start attached while this request waited.
+            Optional<MySqlState.ServerEntry> current = server(request, serverName);
+            if (current.isEmpty()) {
+                return notFound("Server '" + serverName + "' not found");
+            }
+            if (!state.databaseExists(serverName, dbName))
+                return notFound("Database '" + dbName + "' not found");
+            if (hasDataPlane(current.get())) {
+                try {
+                    serverManager.dropDatabase(current.get(), storedDatabaseName(serverName, dbName));
+                } catch (RuntimeException e) {
+                    LOG.errorf(e, "Error dropping database %s on server %s", dbName, serverName);
+                    return Response.status(500).entity(Map.of("error", String.valueOf(e.getMessage()))).build();
+                }
+            }
+            state.removeDatabase(serverName, dbName);
+        }
         return Response.status(204).build();
+    }
+
+    /**
+     * The spelling a database was created with. State matches names case-insensitively, as ARM does, but database
+     * names are case-sensitive in MySQL on Linux, so every statement names the database as it was first created.
+     */
+    private String storedDatabaseName(String serverName, String dbName) {
+        return state.getDatabase(serverName, dbName).map(MySqlState.DatabaseEntry::databaseName).orElse(dbName);
+    }
+
+    private Object serverLock(String serverName) {
+        return startLocks.computeIfAbsent(serverName.toLowerCase(), k -> new Object());
+    }
+
+    /** Whether the server has a running MySQL to apply database changes to. */
+    private boolean hasDataPlane(MySqlState.ServerEntry server) {
+        return !config.services().mysql().mocked() && server.containerId() != null;
+    }
+
+    /**
+     * Creates, in a restored server whose container just started, the databases its state holds: it comes back
+     * with its databases but a fresh, empty container. A failure is logged, not thrown: the server
+     * itself is up, and a later PUT of the database creates it.
+     */
+    private void replayDatabases(MySqlState.ServerEntry server) {
+        for (MySqlState.DatabaseEntry database : server.databases().values()) {
+            try {
+                serverManager.createDatabase(server, database.databaseName());
+            } catch (RuntimeException e) {
+                LOG.errorf(e, "Could not recreate database %s on MySQL server %s", database.databaseName(),
+                    server.serverName());
+            }
+        }
     }
 
     private Response handleDatabaseList(AzureRequest request, String serverName) {
@@ -487,8 +554,8 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
         try {
             JsonNode body  = readBody(request.bodyStream());
             JsonNode props = body.path("properties");
-            String start   = props.path("startIpAddress").asText();
-            String end     = props.path("endIpAddress").asText();
+            String start   = props.path("startIpAddress").asString();
+            String end     = props.path("endIpAddress").asString();
             if (start.isBlank() || end.isBlank())
                 return badRequest("startIpAddress and endIpAddress are required");
             boolean isNew = !state.getFirewallRule(serverName, ruleName).isPresent();
@@ -523,7 +590,7 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
             case "PUT", "PATCH" -> {
                 try {
                     JsonNode body = readBody(request.bodyStream());
-                    String value  = body.path("properties").path("value").asText("");
+                    String value  = body.path("properties").path("value").asString("");
                     state.putConfiguration(serverName, cfgName, value);
                     yield Response.status(200).entity(configurationResponse(serverName, cfgName, value)).build();
                 } catch (Exception e) {
@@ -570,6 +637,9 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
                 return current;
             }
             MySqlState.ServerEntry started = serverManager.startServer(current);
+            // Replayed before the container is attached: a reader that sees a container id takes the early return
+            // above without this lock, so the id is published only once the saved databases exist in it.
+            replayDatabases(started);
             Optional<MySqlState.ServerEntry> attached = state.attachContainer(started);
             if (attached.isEmpty()) {
                 // Deleted while its container started, which delete does not wait for.
@@ -621,7 +691,11 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
         props.put("fullyQualifiedDomainName", s.fullyQualifiedDomainName());
         props.put("state", ready ? "Ready" : "Creating");
         props.put("provisioningState", ready ? "Succeeded" : "Creating");
-        props.put("storage", Map.of("storageSizeGB", s.storageSizeGB()));
+        props.put("storage", s.settings().storage().response(s.storageSizeGB()));
+        props.put("backup", s.settings().backup().response(s.createdAt()));
+        props.put("highAvailability", s.settings().highAvailability().response());
+        props.put("maintenanceWindow", s.settings().maintenanceWindow().response());
+        props.put("replicationRole", s.settings().replicationRole());
         props.put("network", Map.of("publicNetworkAccess", "Enabled"));
         if (s.hostPort() > 0) props.put("localPort", s.hostPort());
 
@@ -711,7 +785,7 @@ public class MySqlHandler implements AzureServiceHandler, Resettable, ResourceIn
     private static Map<String, String> parseTags(JsonNode tagsNode) {
         Map<String, String> tags = new LinkedHashMap<>();
         if (tagsNode != null && tagsNode.isObject()) {
-            tagsNode.fields().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asText()));
+            tagsNode.properties().iterator().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asString()));
         }
         return tags;
     }

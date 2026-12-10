@@ -1,19 +1,21 @@
 package io.floci.az.core.directory;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.az.config.EmulatorConfig;
+import io.floci.az.core.JacksonConfig;
 import io.floci.az.core.Resettable;
 import io.floci.az.core.StoredObject;
 import io.floci.az.core.cloud.CloudCatalog;
 import io.floci.az.core.cloud.CloudProfile;
-import io.floci.az.core.storage.StorageBackend;
-import io.floci.az.core.storage.StorageFactory;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageBatch;
+import io.floci.core.storage.StorageFactory;
 import io.quarkus.runtime.Startup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
-import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -51,7 +53,7 @@ public class AzureDirectory implements Resettable {
 
     private static final String TENANT_PREFIX = "tenant/";
     private static final String SUBSCRIPTION_PREFIX = "subscription/";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private final DirectorySeed seed;
     private final StorageBackend<String, StoredObject> store;
@@ -252,7 +254,7 @@ public class AzureDirectory implements Resettable {
         if (!stale.isEmpty()) {
             LOG.infov("Directory: dropping {0} entries no longer seeded or configured: {1}", stale.size(), stale);
         }
-        store.applyBatch(puts, Set.copyOf(stale));
+        store.apply(StorageBatch.of(puts, Set.copyOf(stale)));
     }
 
     /**
@@ -280,7 +282,7 @@ public class AzureDirectory implements Resettable {
     private static <T> Optional<T> read(String key, StoredObject stored, Class<T> type) {
         try {
             return Optional.of(MAPPER.readValue(stored.data(), type));
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             LOG.warnv(e, "Directory: dropping unreadable entry {0}", key);
             return Optional.empty();
         }
@@ -294,7 +296,7 @@ public class AzureDirectory implements Resettable {
         try {
             return new StoredObject(key, MAPPER.writeValueAsBytes(value), Map.of(), Instant.now(),
                 UUID.randomUUID().toString());
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Directory: cannot serialize " + key, e);
         }
     }
