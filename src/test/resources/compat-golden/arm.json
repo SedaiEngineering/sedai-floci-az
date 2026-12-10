@@ -2338,6 +2338,7 @@
       "name" : "goldensa0001",
       "properties" : {
         "accessTier" : "Hot",
+        "creationTime" : "<timestamp>",
         "encryption" : {
           "keySource" : "Microsoft.Storage",
           "services" : {
@@ -2391,6 +2392,7 @@
       "name" : "goldensa0001",
       "properties" : {
         "accessTier" : "Hot",
+        "creationTime" : "<timestamp>",
         "encryption" : {
           "keySource" : "Microsoft.Storage",
           "services" : {

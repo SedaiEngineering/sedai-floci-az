@@ -504,6 +504,9 @@ public class StorageAccountArmService
         putWritable(properties, requested, READ_ONLY_PROPERTIES);
         properties.put("encryption", encryption(ArmJson.cast(requested.get("encryption"))));
         properties.put("provisioningState", "Succeeded");
+        // Azure stamps creationTime itself; keep the first one so a re-PUT does not move it.
+        properties.put("creationTime", existingProperties.getOrDefault("creationTime",
+                Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()));
         properties.put("isHnsEnabled", hnsEnabled);
         properties.put("primaryEndpoints", primaryEndpoints(account, tlsEnabled));
         properties.put("primaryLocation", location);
