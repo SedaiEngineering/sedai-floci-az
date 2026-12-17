@@ -16,6 +16,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.time.Instant;
+
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -154,13 +156,32 @@ class StorageAccountResourceStoreTest {
 
         given().when().get(account("sub-ro", "rg", "readonlysa") + API)
             .then().statusCode(200)
-            .body("properties", not(hasKey("creationTime")))
+            .body("properties.creationTime", not(equalTo("2020-01-01T00:00:00Z")))
             .body("properties", not(hasKey("secondaryEndpoints")))
             .body("properties", not(hasKey("storageAccountSkuConversionStatus")))
             .body("properties", not(hasKey("minimumTlsVersion")))
             .body("properties.accessTier", equalTo("Hot"))
             .body("properties.encryption.services.blob", not(hasKey("lastEnabledTime")))
             .body("properties.encryption.services.blob.keyType", equalTo("Account"));
+    }
+
+    @Test
+    void anAccountKeepsTheCreationTimeItWasCreatedWith() {
+        String path = account("sub-created", "rg", "createdsa") + API;
+        given().contentType("application/json").body(BODY).when().put(path).then().statusCode(200);
+        String created = given().when().get(path).then().statusCode(200)
+            .extract().path("properties.creationTime");
+        Instant.parse(created);
+
+        given().contentType("application/json")
+            .body("{\"location\":\"eastus\",\"kind\":\"StorageV2\",\"sku\":{\"name\":\"Standard_LRS\"},"
+                + "\"tags\":{\"env\":\"test\"}}")
+            .when().put(path).then().statusCode(200);
+        given().contentType("application/json").body("{\"properties\":{\"accessTier\":\"Cool\"}}")
+            .when().patch(path).then().statusCode(200);
+
+        given().when().get(path).then().statusCode(200)
+            .body("properties.creationTime", equalTo(created));
     }
 
     @Test
